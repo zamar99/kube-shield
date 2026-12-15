@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KubeShield · Kubernetes security assessment</title>
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/theme.js"></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <button id="menu" class="icon-btn only-mobile" aria-label="Toggle navigation" aria-expanded="false" aria-controls="nav">☰</button>
+    <a class="brand" href="#/connect"><svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 4 7v8c0 7.5 5 13 12 15 7-2 12-7.500 12-15V7z" fill="var(--coral)"/><path d="m11 16 4 4 7-8" fill="none" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg><span>KubeShield</span></a>
+    <div id="conn-pill" class="pill" hidden></div>
+    <span class="grow"></span>
+    <span id="readonly" class="chip mint" title="KubeShield only issues read-only Kubernetes API requests">🔒 Read-only</span>
+    <button id="theme" class="icon-btn" aria-pressed="false" aria-label="Switch theme" title="Switch theme"></button>
+  </header>
+  <div class="shell">
+    <nav id="nav" aria-label="Main"></nav>
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <div id="toasts" role="status" aria-live="polite"></div>
+  <dialog id="dlg" aria-labelledby="dlg-title"></dialog>
+</body>
+</html>

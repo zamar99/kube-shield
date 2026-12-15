@@ -1,0 +1,39 @@
+# Least-privilege, read-only identity for KubeShield. Apply as a cluster admin, then create a kubeconfig for the ServiceAccount.
+# It grants LIST on the resources KubeShield reads. It deliberately omits: secrets (values), pods/exec, and any write verb.
+# Secret *metadata* (names and types) is read through a list on secrets, which Kubernetes cannot separate from values at the RBAC level.
+# If you do not want even that, omit the 'secrets' rule: SEC-004 will then be reported as "Not assessed".
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: kubeshield-reader, namespace: kube-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: kubeshield-reader}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods, services, serviceaccounts, configmaps, persistentvolumes, persistentvolumeclaims, secrets]
+    verbs: [get, list]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: [roles, rolebindings, clusterroles, clusterrolebindings]
+    verbs: [get, list]
+  - apiGroups: ["networking.k8s.io"]
+    resources: [networkpolicies, ingresses]
+    verbs: [get, list]
+  - apiGroups: ["storage.k8s.io"]
+    resources: [storageclasses]
+    verbs: [get, list]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: [validatingwebhookconfigurations]
+    verbs: [get, list]
+  - nonResourceURLs: ["/version", "/readyz", "/readyz/*"]
+    verbs: [get]
+  # Optional (kubelet config checks ND-003/ND-004). nodes/proxy is powerful; omit it if you can live without those checks.
+  # - apiGroups: [""]
+  #   resources: [nodes/proxy]
+  #   verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: kubeshield-reader}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: kubeshield-reader}
+subjects: [{kind: ServiceAccount, name: kubeshield-reader, namespace: kube-system}]

@@ -1,0 +1,25 @@
+services:
+  kubeshield:
+    build: .
+    image: kubeshield:local
+    ports:
+      - "127.0.0.1:${KUBESHIELD_PORT:-8080}:8080"   # loopback only: do not expose without KUBESHIELD_ACCESS_TOKEN
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      KUBESHIELD_PORT: "8080"
+      KUBESHIELD_ALLOWED_HOSTS: ${KUBESHIELD_ALLOWED_HOSTS:-localhost:8080,127.0.0.1:8080}
+      KUBESHIELD_AGENT_URL: ${KUBESHIELD_AGENT_URL:-http://host.docker.internal:7788}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # needed on Linux; Docker Desktop provides it already
+    volumes:
+      - kubeshield-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+volumes:
+  kubeshield-data:

@@ -1,0 +1,75 @@
+# INTENTIONALLY INSECURE sample workloads for testing KubeShield on a disposable local cluster (Minikube).
+# Never apply this to a shared or production cluster. All credentials below are fake.
+apiVersion: v1
+kind: Namespace
+metadata: {name: ks-lab}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ks-lab-safe
+  labels: {pod-security.kubernetes.io/enforce: restricted}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: risky-web, namespace: ks-lab}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: risky-web}}
+  template:
+    metadata: {labels: {app: risky-web}}
+    spec:
+      hostPID: true
+      containers:
+        - name: web
+          image: nginx:latest
+          securityContext: {privileged: true, runAsUser: 0}
+          env:
+            - {name: DB_PASSWORD, value: demo-only-credential}
+          volumeMounts: [{name: sock, mountPath: /var/run/docker.sock}]
+      volumes:
+        - name: sock
+          hostPath: {path: /var/run/docker.sock}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: risky-web, namespace: ks-lab}
+spec:
+  type: NodePort
+  selector: {app: risky-web}
+  ports: [{port: 80}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: ks-lab-default-admin}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}
+subjects: [{kind: ServiceAccount, name: default, namespace: ks-lab}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: app-config, namespace: ks-lab}
+data: {API_TOKEN: fake-token-value-123456, LOG_LEVEL: info}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hardened-web, namespace: ks-lab-safe}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: hardened-web}}
+  template:
+    metadata: {labels: {app: hardened-web}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 200m, memory: 128Mi}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}, {name: cache, mountPath: /var/cache/nginx}, {name: run, mountPath: /var/run}]
+      volumes: [{name: tmp, emptyDir: {}}, {name: cache, emptyDir: {}}, {name: run, emptyDir: {}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: ks-lab-safe}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
