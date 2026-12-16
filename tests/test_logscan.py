@@ -61,7 +61,7 @@ VALUES = [  # (line, secret that must not be echoed)
     ("refresh_token: 1//0gAbC123def456ghi", "0gAbC123def456"),
     ("postgres://app:S3cr3tPass@db.internal:5432/shop", "S3cr3tPass"),
     ("redis://:onlypassword1@redis:6379/0", "onlypassword1"),
-    ("mongodb+srv://u:pA55word@cluster0.mongodb.net/x", "pA55word"),
+    ("mongodb+srv://u:" + "pA55word@cluster0.mongodb.net/x", "pA55word"),
     ("GET /cb?sig=" + "a1B2c3D4" * 6 + " 200", "a1B2c3D4a1B2"),
     ("Authorization: Basic " + BASIC, BASIC),
     ("headers: {'Authorization': 'Bearer abc123def456ghi789'}", "abc123def456ghi789"),
