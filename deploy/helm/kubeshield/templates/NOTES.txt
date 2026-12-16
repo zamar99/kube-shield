@@ -1,0 +1,16 @@
+KubeShield is installed in namespace {{ .Release.Namespace }} and can read only that namespace.
+
+1. Wait for it:
+     kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "kubeshield.name" . }}
+2. Get the first admin password:
+     kubectl -n {{ .Release.Namespace }} get secret {{ include "kubeshield.secretName" . }} -o jsonpath='{.data.admin-password}' | base64 -d; echo
+3. Open it:
+{{- if .Values.ingress.enabled }}
+     https://{{ .Values.ingress.host }}
+{{- else }}
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kubeshield.name" . }} 8080:{{ .Values.service.port }}
+     http://localhost:8080
+{{- end }}
+   Sign in as "admin" and choose a new password.{{ if .Values.scan.onStart }} A {{ .Values.scan.onStart }} scan starts automatically.{{ end }}
+
+CPU and memory charts need metrics-server in the cluster.

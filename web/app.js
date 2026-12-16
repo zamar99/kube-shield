@@ -71,7 +71,7 @@ function copyable(text) {
 }
 const skeleton = (n = 4) => h('div', { 'aria-busy': 'true', 'aria-label': 'Loading' }, Array.from({ length: n }, () => h('div', { class: 'skeleton' })));
 const forRole = adminText => isAdmin() ? adminText : 'No scan report is available yet. An administrator needs to run a scan.';
-const runScanLink = () => isAdmin() ? runScanLink() : null;
+const runScanLink = () => isAdmin() ? h('a', { class: 'btn primary', href: '#/scan' }, 'Run a scan') : null;
 const empty = (icon, title, text, action) => h('div', { class: 'empty' }, h('div', { class: 'big', 'aria-hidden': 'true' }, icon), h('h2', {}, title), h('p', {}, text), action);
 const banner = (kind, ...kids) => h('div', { class: 'banner ' + kind, role: kind === 'err' ? 'alert' : null }, ...kids);
 const demoBanner = () => (state.conn?.demo || (state.pageDemo && ['overview', 'findings', 'coverage'].includes(route()))) ? banner('demo', 'DEMO MODE: every object on this page is fictional sample data, not a real cluster. Findings come from the real scanners running on that sample data.') : null;
@@ -116,12 +116,13 @@ function trend(points) {  // points: [{x:label, y:score}] oldest first
 }
 
 // ---------------------------------------------------------------- shell: nav, theme, router
-const NAV = [['connect', '🔌', 'Connect', true], ['overview', '📊', 'Overview'], ['namespaces', '🗂️', 'Namespaces', true], ['pods', '📦', 'Pods', true], ['scan', '🛡️', 'Scan', true], ['findings', '🔎', 'Findings'], ['coverage', '✅', 'Coverage'], ['history', '🕘', 'History'], ['users', '👥', 'Users', true]];
+const NAV = [['connect', '🔌', 'Connect', true], ['overview', '📊', 'Overview'], ['services', '🕸️', 'Service map'], ['monitoring', '📈', 'Monitoring'], ['namespaces', '🗂️', 'Namespaces', true], ['pods', '📦', 'Pods', true], ['scan', '🛡️', 'Scan', true], ['findings', '🔎', 'Findings'], ['coverage', '✅', 'Coverage'], ['history', '🕘', 'History'], ['users', '👥', 'Users', true]];
 const ADMIN_PAGES = new Set(NAV.filter(n => n[3]).map(n => n[0]));
-function route() { return (location.hash.replace(/^#\//, '') || (isAdmin() ? 'connect' : 'overview')).split('?')[0]; }
+const LIVE_PAGES = new Set(['services', 'monitoring']);  // viewers get these only on an in-cluster install
+function route() { return (location.hash.replace(/^#\//, '') || (isAdmin() && !state.config?.in_cluster ? 'connect' : 'overview')).split('?')[0]; }
 function renderNav() {
   const cur = route();
-  clear($('#nav')).append(...NAV.filter(n => isAdmin() || !n[3]).map(([id, icon, label]) => {
+  clear($('#nav')).append(...NAV.filter(n => isAdmin() || (!n[3] && (state.config.in_cluster || !LIVE_PAGES.has(n[0])))).map(([id, icon, label]) => {
     const locked = isAdmin() && !state.conn && !['connect', 'users'].includes(id);
     return h('a', { href: '#/' + id, 'aria-current': cur === id ? 'page' : null, 'aria-disabled': locked ? 'true' : null, tabindex: locked ? '-1' : null }, h('span', { 'aria-hidden': 'true' }, icon), label);
   }));
@@ -167,6 +168,11 @@ async function connectPage() {
   const cfg = state.config;
   const root = h('div', { class: 'stack' }, h('h1', {}, 'Connect a cluster'),
     h('p', { class: 'muted' }, 'KubeShield only reads from your cluster. Credentials stay on the KubeShield server, in a private temporary directory that is deleted when you disconnect.'));
+  if (cfg.in_cluster && state.conn?.method !== 'in-cluster') {
+    const own = h('button', { class: 'btn primary' }, 'Connect to this namespace');
+    own.onclick = busy(own, 'Connecting…', async () => connected((await api('/connect/in-cluster', {})).connection));
+    root.append(h('div', { class: 'card stack' }, h('h2', {}, 'This installation'), h('p', {}, 'Use the service account KubeShield runs as, limited to its own namespace.'), h('div', {}, own)));
+  }
   if (state.conn) {
     const c = state.conn;
     root.append(h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Connected'), h('span', { class: 'chip mint' }, '● Connected')),
@@ -283,6 +289,15 @@ function dashboard(scan, history) {
 }
 
 // ---------------------------------------------------------------- page: overview
+/* While a scan runs, redraw the overview once it finishes. */
+function scanProgress(hist) {
+  const running = hist.items.find(x => x.status === 'running');
+  if (!running) return null;
+  every('overview', 3000, async () => { if (!(await api('/scans')).items.some(x => x.id === running.id && x.status === 'running')) render(); });
+  return banner('', h('span', { class: 'spinner', 'aria-hidden': 'true' }), ` A ${running.profile} scan is running. This page updates when it finishes.`);
+}
+const reportLinks = scan => h('div', { class: 'row' }, h('a', { class: 'btn primary', href: `/api/scans/${scan.id}/report.html`, target: '_blank', rel: 'noopener' }, 'Full report with suggested fixes'),
+  h('a', { class: 'btn', href: '#/findings?scan=' + scan.id }, 'Browse findings'));
 async function overviewPage() {
   if (!isAdmin()) return viewerOverview();
   const [c, hist] = await Promise.all([api('/cluster'), api('/scans')]);
@@ -299,21 +314,22 @@ async function overviewPage() {
     c.nodes.items.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('caption', { class: 'small muted', style: 'text-align:left;padding:8px 12px' }, 'Nodes'),
       h('thead', {}, h('tr', {}, ['Node', 'Ready', 'Roles', 'Kubelet', 'Runtime', 'Pressure'].map(x => h('th', {}, x)))),
       h('tbody', {}, c.nodes.items.map(n => h('tr', {}, h('td', {}, n.name), h('td', {}, n.ready ? h('span', { class: 'chip mint' }, '✓ Ready') : h('span', { class: 'chip coral' }, '✕ Not ready')), h('td', {}, n.roles.join(', ') || '—'), h('td', {}, n.kubelet), h('td', {}, n.runtime), h('td', {}, n.pressure.join(', ') || 'none')))))) : null,
-    h('h2', {}, 'Latest security assessment'));
-  if (!done) body.append(empty('🛡️', 'No scans yet', forRole('Run a scan to see your security score, findings and recommendations.'), runScanLink()));
-  else { const full = await api('/scans/' + done.id); body.append(h('p', { class: 'muted small' }, `${done.profile} scan · ${when(done.started)} · ${done.status}`), dashboard(full, hist.items)); }
+    h('h2', {}, 'Latest security assessment'), scanProgress(hist) || '');
+  if (!done) { if (!hist.items.some(x => x.status === 'running')) body.append(empty('🛡️', 'No scans yet', forRole('Run a scan to see your security score, findings and recommendations.'), runScanLink())); }
+  else { const full = await api('/scans/' + done.id); body.append(h('p', { class: 'muted small' }, `${done.profile} scan · ${when(done.started)} · ${done.status}`), reportLinks(done), dashboard(full, hist.items)); }
   return body;
 }
 
 async function viewerOverview() {  // viewers see the latest report only: no live cluster calls, no connection details
   const hist = await api('/scans'); const done = hist.items.find(x => ['completed', 'partial'].includes(x.status));
-  if (!done) return empty('🛡️', 'No scans yet', forRole(''));
+  const progress = scanProgress(hist);
+  if (!done) return progress || empty('🛡️', 'No scans yet', forRole(''));
   state.pageDemo = done.source === 'demo';
   const full = await api('/scans/' + done.id);
   return h('div', { class: 'stack' }, h('h1', {}, 'Overview'),
     h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { class: 'grow' }, done.cluster_name || 'Cluster'), h('span', { class: 'chip' }, '👁 Read-only access')),
       h('p', { class: 'small muted' }, `Latest report: ${done.profile} scan · ${when(done.started)} · ${done.status}`)),
-    dashboard(full, hist.items));
+    progress, reportLinks(done), dashboard(full, hist.items));
 }
 
 // ---------------------------------------------------------------- page: namespaces
@@ -406,7 +422,7 @@ async function scanPage() {
   return h('div', { class: 'stack' }, h('h1', {}, 'Run a security scan'),
     !state.config.tools.trivy ? banner('warn', 'Trivy is not installed here, so image vulnerability (CVE) checks will be reported as "Not assessed". The Docker image bundles it.') : null,
     h('div', { class: 'card stack' }, h('h2', {}, 'Profile'), h('div', { class: 'grid g2', role: 'radiogroup', 'aria-label': 'Scan profile' }, profiles.map(([k, label]) => h('label', { class: 'choice' }, h('input', { type: 'radio', name: 'profile', checked: k === profile, onchange: () => { profile = k; sessionStorage.setItem('ks-profile', k); catBox.hidden = k !== 'custom'; } }), h('span', {}, h('b', {}, k[0].toUpperCase() + k.slice(1)), h('br'), h('span', { class: 'small muted' }, label))))), catBox,
-      h('p', { class: 'small' }, h('b', {}, 'Scope: '), all ? 'all namespaces' : `${state.included.size} of ${names.length} namespaces`, '. Cluster-scoped checks always run. ', h('a', { href: '#/namespaces' }, 'Change namespaces')),
+      h('p', { class: 'small' }, h('b', {}, 'Scope: '), scopedNs() ? `only the namespace ${scopedNs()}. Checks that need cluster-wide access are skipped.` : [all ? 'all namespaces' : `${state.included.size} of ${names.length} namespaces`, '. Cluster-scoped checks always run. ', h('a', { href: '#/namespaces' }, 'Change namespaces')]),
       h('div', { class: 'row' }, run, h('span', { class: 'small muted' }, '🔒 Read-only. Nothing in your cluster is created, changed or deleted.'))), prog,
     h('div', { class: 'card' }, h('h2', {}, 'Permissions of the connected identity'), denied.length ? banner('warn', `${denied.length} resource type(s) are not readable. Checks that need them will be reported as "Not assessed", never as passed.`) : banner('ok', 'All probed resources are readable cluster-wide.'),
       h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Resource', 'Verb', 'Access', 'Enables'].map(x => h('th', {}, x)))),
@@ -504,7 +520,7 @@ async function historyPage() {
     h('div', { class: 'card stack' }, h('h2', {}, 'Compare two scans'), h('div', { class: 'row' }, opt('a'), opt('b'), cmp), out));
 }
 
-const PAGES = { connect: connectPage, overview: overviewPage, namespaces: namespacesPage, pods: podsPage, scan: scanPage, findings: findingsPage, coverage: coveragePage, history: historyPage, users: usersPage };
+const PAGES = { connect: connectPage, overview: overviewPage, services: servicesPage, monitoring: monitoringPage, namespaces: namespacesPage, pods: podsPage, scan: scanPage, findings: findingsPage, coverage: coveragePage, history: historyPage, users: usersPage };
 
 // ---------------------------------------------------------------- page: users (admin)
 function secretDialog(title, username, password) {
@@ -559,7 +575,7 @@ function showLogin(message) {
   clear($('#main')).append(h('div', { class: 'login card stack' },
     h('h1', {}, 'Sign in to KubeShield'), message ? banner('warn', message) : null,
     h('form', { class: 'stack', onsubmit: go }, field('Username', user), field('Password', pass), btn),
-    h('p', { class: 'small muted' }, 'First time? The administrator password is printed once in the server log: ', h('code', {}, 'docker compose logs kubeshield'), '.')));
+    h('p', { class: 'small muted' }, 'First time? With Docker the administrator password is printed once in ', h('code', {}, 'docker compose logs kubeshield'), '. With Helm, the install notes show how to read it from its Secret.')));
   user.focus();
 }
 function passwordForm(forced, done) {

@@ -17,6 +17,7 @@ PERMISSION_PROBES = [  # (verb, resource, what it enables)
     ("list", "persistentvolumeclaims", "Storage checks"), ("list", "storageclasses.storage.k8s.io", "Storage encryption check"),
     ("list", "validatingwebhookconfigurations.admissionregistration.k8s.io", "Admission controller detection"),
     ("get", "nodes/proxy", "Kubelet configuration checks"),
+    ("list", "pods.metrics.k8s.io", "CPU and memory on the Monitoring page"),
 ]
 
 
@@ -133,6 +134,6 @@ def permissions(kube) -> list:
             allowed = kube.can_i(verb, resource, all_namespaces=resource != "nodes/proxy" and not resource.startswith(("namespaces", "nodes", "clusterrole", "persistentvolumes", "storageclasses", "validating")))
         except Exception:
             allowed = None
-        return {"verb": verb, "resource": resource.split(".")[0], "allowed": allowed, "enables": why}
+        return {"verb": verb, "resource": "pod metrics" if "metrics" in resource else resource.split(".")[0], "allowed": allowed, "enables": why}
     with ThreadPoolExecutor(4) as pool:
         return list(pool.map(probe, PERMISSION_PROBES))

@@ -1,0 +1,50 @@
+image:
+  repository: kubeshield      # no public image is published: build it and push it to your registry (see README)
+  tag: ""                     # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+auth:
+  # First administrator password (at least 10 characters). Leave empty to generate one. It must be changed at first sign-in.
+  adminPassword: ""
+  # Or name an existing Secret that has the key "admin-password".
+  existingSecret: ""
+
+scan:
+  onStart: full               # quick | full | compliance | "" (do not scan at start)
+  logLines: 1000              # newest log lines checked for credentials per container; 0 turns it off
+
+rbac:
+  # Lets the Secret checks see names and types. Kubernetes has no metadata-only permission: granting this also
+  # allows the service account to read Secret VALUES in the namespace. KubeShield never requests them.
+  readSecretMetadata: false
+
+metricsInterval: 15           # seconds between CPU/memory samples (needs metrics-server)
+
+persistence:
+  enabled: true               # accounts, scan history and the Trivy database
+  size: 5Gi
+  storageClass: ""
+  existingClaim: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# Host header values accepted besides localhost, 127.0.0.1 and the Service name (for example a different port-forward port).
+allowedHosts: []
+
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecret: ""               # required: sign-in passwords must not travel over plain HTTP
+  annotations: {}
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {cpu: "1", memory: 1536Mi}   # image CVE scanning (Trivy) is the memory-hungry part
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

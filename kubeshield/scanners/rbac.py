@@ -13,13 +13,13 @@ def _bootstrapped(role):
 
 def _roles(ctx):
     """(kind, role) for all non-default Roles and ClusterRoles in scope."""
-    out = [("ClusterRole", r) for r in ctx.items("clusterroles") if not _bootstrapped(r) and r["metadata"]["name"] not in DEFAULT_ROLES]
+    out = [("ClusterRole", r) for r in ctx.items("clusterroles", optional=ctx.scoped) if not _bootstrapped(r) and r["metadata"]["name"] not in DEFAULT_ROLES]
     out += [("Role", r) for r in ctx.items("roles")]
     return out
 
 
 def _bindings(ctx):
-    out = [("ClusterRoleBinding", b) for b in ctx.items("clusterrolebindings")]
+    out = [("ClusterRoleBinding", b) for b in ctx.items("clusterrolebindings", optional=ctx.scoped)]
     out += [("RoleBinding", b) for b in ctx.items("rolebindings")]
     return out
 

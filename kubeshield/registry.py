@@ -83,6 +83,11 @@ class CheckCtx:
         self.evaluated = 0
         self.partial: List[str] = []
 
+    @property
+    def scoped(self) -> bool:
+        """True when the identity can only see one namespace, so cluster objects are expected to be unreadable."""
+        return bool(getattr(self.snap, "namespace", None))
+
     def in_scope(self, namespace: str) -> bool:
         return self.namespaces is None or namespace in self.namespaces
 

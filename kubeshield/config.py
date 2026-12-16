@@ -12,6 +12,12 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get("KUBESHIELD_" + name, default).strip()
 
 
+def _file(name: str) -> str:
+    """Contents of the file named by KUBESHIELD_<name> (a mounted Secret), or ""."""
+    path = _env(name)
+    return Path(path).read_text().strip() if path else ""
+
+
 def _int(name: str, default: int, low: int, high: int) -> int:
     try:
         return max(low, min(high, int(_env(name, str(default)))))
@@ -40,6 +46,11 @@ class Settings:
     kubectl_bin: str = "kubectl"
     trivy_bin: str = "trivy"
     tmp_dir: Optional[str] = None
+    in_cluster: bool = False  # installed in a cluster (Helm): use the pod's service account, one namespace
+    sa_dir: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+    scan_on_start: str = ""  # scan profile to run at start when in_cluster; "" disables
+    admin_password: str = field(default="", repr=False)  # first admin password; never printed when set
+    metrics_interval: int = 15
 
     @property
     def db_path(self) -> str:
@@ -68,6 +79,10 @@ class Settings:
             max_parallel=_int("MAX_PARALLEL", 4, 1, 16),
             kubectl_bin=_env("KUBECTL", "kubectl"), trivy_bin=_env("TRIVY", "trivy"),
             tmp_dir=_env("TMP_DIR") or None,
+            in_cluster=_env("IN_CLUSTER").lower() == "true",
+            scan_on_start=_env("SCAN_ON_START"),
+            admin_password=_file("ADMIN_PASSWORD_FILE"),
+            metrics_interval=_int("METRICS_INTERVAL", 15, 5, 300),
         )
 
     def private_tempdir(self, prefix: str) -> str:

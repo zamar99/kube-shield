@@ -68,13 +68,16 @@ class Accounts:
         self.lock = threading.Lock()
 
     # ---- first run / recovery
-    def bootstrap(self):
-        """Create the first admin if there are no users. Returns the one-time password, or None."""
+    def bootstrap(self, preset: str = ""):
+        """Create the first admin if there are no users. Returns the generated password to print, or None
+        (users exist, or the password was supplied and so must not be printed)."""
         if self.store.count_users():
             return None
-        password = generate_password()
+        if preset:
+            check_password_policy(preset, "admin")
+        password = preset or generate_password()
         self.store.add_user("admin", hash_password(password), "admin", must_change=True)
-        return password
+        return None if preset else password
 
     def reset_admin(self) -> str:
         password = generate_password()

@@ -8,6 +8,8 @@ NSA = "NSA-CISA: Pod security"
 
 def _literal(env):
     value = env.get("value")
+    if env["name"].upper().endswith(("_FILE", "_PATH")) and str(value).startswith("/"):
+        return False  # says where the secret is mounted, not what it is
     return bool(value) and not MASK.fullmatch(value) and "$(" not in value and (sensitive(env["name"]) or bool(candidates(value)))
 
 

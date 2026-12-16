@@ -24,6 +24,7 @@ NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _N = r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?"
 # The only API paths `get --raw` may request. Anything else (for example /api/v1/secrets) is refused.
 RAW_PATHS = re.compile(rf"/version|/readyz\?verbose|/api/v1/nodes/{_N}/proxy/configz|"
+                       rf"/apis/metrics\.k8s\.io/v1beta1/namespaces/{_N}/pods|"
                        rf"/api/v1/namespaces/{_N}/pods/{_N}/log\?container={_N}&tailLines=\d{{1,6}}&limitBytes=\d{{1,9}}(&previous=true)?")
 
 # kind -> (kubectl resource, namespaced)
@@ -100,6 +101,7 @@ class Kube:
     """Live cluster access via kubectl."""
 
     live = True
+    namespace: Optional[str] = None  # set when access is limited to one namespace (in-cluster install)
 
     def __init__(self, kubeconfig: str, context: Optional[str] = None, kubectl: str = "kubectl",
                  timeout: int = 30, max_parallel: int = 4, cache_dir: Optional[str] = None):
@@ -190,6 +192,11 @@ class Kube:
 
     def list(self, kind: str, namespaces: Optional[Sequence[str]] = None) -> Fetch:
         resource, namespaced = RESOURCES[kind]
+        if self.namespace:
+            if kind == "namespaces":  # a Role can `get` its own namespace, never list them
+                return self._own_namespace()
+            if namespaced and namespaces is None:
+                namespaces = [self.namespace]
         if kind == "controlplane":
             return self._fetch(["get", "pods", "-n", "kube-system", "-l", "tier=control-plane", "-o", "json"])
         if not namespaced:
@@ -203,6 +210,22 @@ class Kube:
                 return fetched
             return self._per_namespace(kind, names)
         return self._per_namespace(kind, list(namespaces))
+
+    def _own_namespace(self) -> Fetch:
+        try:
+            return Fetch(items=[json.loads(self.run("get", "namespace", self.namespace, "-o", "json"))])
+        except Denied as e:
+            return Fetch(denied=True, error=str(e))
+        except Unauthorized:
+            raise
+        except (KubeError, ValueError) as e:
+            return Fetch(error=str(e))
+
+    def pod_metrics(self, namespace: str) -> list:
+        """CPU and memory use per pod from metrics-server (raises if the metrics API is not there)."""
+        if not NAME_RE.match(namespace):
+            raise KubeError("Invalid namespace.")
+        return json.loads(self.run("get", "--raw", f"/apis/metrics.k8s.io/v1beta1/namespaces/{namespace}/pods")).get("items", [])
 
     def _per_namespace(self, kind: str, names: Sequence[str]) -> Fetch:
         names = [n for n in names if NAME_RE.match(n)]
@@ -238,7 +261,7 @@ class Kube:
         return self.run("get", "--raw", path + ("&previous=true" if previous else ""))
 
     def can_i(self, verb: str, resource: str, all_namespaces: bool = True) -> Optional[bool]:
-        args = ["auth", "can-i", verb, resource] + (["--all-namespaces"] if all_namespaces else [])
+        args = ["auth", "can-i", verb, resource] + (["-n", self.namespace] if self.namespace else ["--all-namespaces"] if all_namespaces else [])
         out = self.run(*args, ok_codes=(0, 1)).strip().lower()
         return True if out.startswith("yes") else False if out.startswith("no") else None
 

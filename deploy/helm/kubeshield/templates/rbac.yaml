@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kubeshield.name" . }}
+  labels: {{- include "kubeshield.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# A Role, never a ClusterRole: KubeShield can only read the namespace it is installed in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "kubeshield.name" . }}
+  labels: {{- include "kubeshield.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [{{ .Release.Namespace | quote }}]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods, services, serviceaccounts, configmaps, persistentvolumeclaims]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, networkpolicies]
+    verbs: [get, list]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [get, list]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods]
+    verbs: [get, list]
+  {{- if .Values.rbac.readSecretMetadata }}
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [list]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "kubeshield.name" . }}
+  labels: {{- include "kubeshield.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kubeshield.name" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ include "kubeshield.name" . }}
+  apiGroup: rbac.authorization.k8s.io

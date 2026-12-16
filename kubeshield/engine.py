@@ -19,6 +19,13 @@ from .registry import CATEGORIES, REGISTRY, SEVERITIES, SEVERITY_WEIGHT, CheckCt
 
 log = logging.getLogger("kubeshield.engine")
 MAX_FINDINGS_PER_CHECK = 200
+CLUSTER_ONLY = {"nodes", "controlplane", "webhooks", "clusterroles", "clusterrolebindings", "persistentvolumes", "storageclasses"}
+
+
+def needs_cluster_access(chk) -> bool:
+    """True if the check cannot say anything with access to a single namespace."""
+    needs = set(chk.needs)
+    return bool(needs & {"nodes", "controlplane"}) or bool(needs) and needs <= CLUSTER_ONLY
 PROFILES = {
     "quick": {"label": "Quick (workloads, RBAC, network, secrets including recent logs)", "categories": ["workload", "rbac", "network", "secrets", "compliance"]},
     "full": {"label": "Full (every category, including image CVEs)", "categories": list(CATEGORIES)},
@@ -133,7 +140,8 @@ class Engine:
         with self._lock:
             if any(s.status == "running" and s.cluster_id == conn.cluster_id for s in self.scans.values()):
                 raise ValueError("A scan is already running for this cluster.")
-            scan = Scan(conn, profile, categories, namespaces, set(excluded))
+            only = getattr(conn.collector, "namespace", None)
+            scan = Scan(conn, profile, categories, [only] if only else namespaces, set(excluded))
             self.scans[scan.id] = scan
         threading.Thread(target=self._run, args=(scan, conn), daemon=True, name="scan-" + scan.id).start()
         return scan
@@ -156,6 +164,8 @@ class Engine:
                 chk, wanted = item
                 if not wanted or chk.id in scan.excluded:
                     return self._result(chk, "skipped", "Excluded by the scan profile or by the user.")
+                if getattr(conn.collector, "namespace", None) and needs_cluster_access(chk):
+                    return self._result(chk, "skipped", "Needs cluster-wide access. This install can only read its own namespace.")
                 if scan.cancel.is_set():
                     return self._result(chk, "not_assessed", "Scan was cancelled before this check ran.")
                 if time.monotonic() > deadline:

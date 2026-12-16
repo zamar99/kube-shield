@@ -3,6 +3,7 @@ from a real cluster, and scans made against it are stored with source='demo'."""
 from __future__ import annotations
 
 import copy
+import time
 from typing import Dict, List, Optional
 
 from .kube import Fetch, RESOURCES
@@ -36,7 +37,7 @@ def pod(ns, name, image, owner=None, sc=None, psc=None, spec=None, env=None, res
     refs = [{"kind": "ReplicaSet", "name": owner + "-7d9f8b6c4d", "controller": True}] if owner else []
     status = {"phase": phase, "containerStatuses": [{"name": c["name"], "ready": phase == "Running", "restartCount": 0}]}
     status.update(status_extra or {})
-    return {"metadata": _meta(name, ns, ownerReferences=refs), "spec": pspec, "status": status}
+    return {"metadata": _meta(name, ns, {"app": owner} if owner else None, ownerReferences=refs), "spec": pspec, "status": status}
 
 
 HARDENED = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "runAsNonRoot": True, "runAsUser": 10001,
@@ -92,9 +93,9 @@ def build() -> Dict[str, list]:
                          {"metadata": _meta("deployer"), "rules": [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"], "verbs": ["bind", "escalate"]}]}],
         "roles": [], "serviceaccounts": [{"metadata": _meta("default", "shop")}, {"metadata": _meta("ledger", "payments")}],
         "services": [
-            {"metadata": _meta("web", "shop"), "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]}},
-            {"metadata": _meta("admin", "shop"), "spec": {"type": "NodePort", "ports": [{"port": 8080, "nodePort": 31080}]}},
-            {"metadata": _meta("proxy", "monitoring"), "spec": {"type": "ClusterIP", "externalIPs": ["203.0.113.10"], "ports": [{"port": 80}]}},
+            {"metadata": _meta("web", "shop"), "spec": {"type": "LoadBalancer", "selector": {"app": "web"}, "ports": [{"port": 80}]}},
+            {"metadata": _meta("admin", "shop"), "spec": {"type": "NodePort", "selector": {"app": "api"}, "ports": [{"port": 8080, "nodePort": 31080}]}},
+            {"metadata": _meta("proxy", "monitoring"), "spec": {"type": "ClusterIP", "selector": {"app": "grafana"}, "externalIPs": ["203.0.113.10"], "ports": [{"port": 80}]}},
             {"metadata": _meta("dashboard", "kube-system"), "spec": {"type": "NodePort", "ports": [{"port": 443, "nodePort": 30443}]}},
         ],
         "ingresses": [{"metadata": _meta("shop", "shop"), "spec": {"rules": [{"host": "shop.example.com"}]}}],
@@ -124,6 +125,13 @@ LOGS = {
 class DemoKube:
     live = False
     demo = True
+
+    def pod_metrics(self, namespace: str) -> list:
+        """Fictional usage that drifts a little, so the demo charts have something to draw."""
+        step = int(time.time() // 15)
+        return [{"metadata": {"name": p["metadata"]["name"]}, "containers": [{"name": p["spec"]["containers"][0]["name"], "usage": {
+            "cpu": f"{20 + (step * 7 + i * 13) % 60}m", "memory": f"{64 + i * 24 + (step * 3 + i) % 20}Mi"}}]}
+            for i, p in enumerate(self.data["pods"]) if p["metadata"]["namespace"] == namespace]
 
     def __init__(self):
         self.data = build()

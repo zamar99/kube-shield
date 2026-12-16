@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 
 from .demo import DemoKube
 from .hostcli import HostCLIError, LocalHost
-from .kube import Kube, KubeError, Unauthorized
+from .kube import NAME_RE, Kube, KubeError, Unauthorized
 from .redact import redact
 
 ALLOWED_USER_KEYS = {"token", "username", "password", "client-certificate-data", "client-key-data", "as", "as-groups", "as-user-extra", "as-uid"}
@@ -268,6 +268,32 @@ class ConnectionManager:
         if old:
             old.close()
         return conn
+
+    def connect_in_cluster(self) -> Connection:
+        """The pod's own service account. kubectl re-reads tokenFile each call, so token rotation just works."""
+        sa = Path(self.settings.sa_dir)
+        host, port = os.environ.get("KUBERNETES_SERVICE_HOST"), os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        try:
+            namespace = (sa / "namespace").read_text().strip()
+        except OSError:
+            namespace = ""
+        if not (self.settings.in_cluster and host and NAME_RE.match(namespace)):
+            raise ConnectError("KubeShield is not running inside a cluster with a service account.", "not_in_cluster")
+        tmp = self.settings.private_tempdir("ks-conn-")
+        try:
+            server = f"https://[{host}]:{port}" if ":" in host else f"https://{host}:{port}"
+            path = Path(tmp) / "kubeconfig"
+            _write_private(path, json.dumps({
+                "apiVersion": "v1", "kind": "Config", "current-context": "in-cluster",
+                "clusters": [{"name": "in", "cluster": {"server": server, "certificate-authority": str(sa / "ca.crt")}}],
+                "users": [{"name": "sa", "user": {"tokenFile": str(sa / "token")}}],
+                "contexts": [{"name": "in-cluster", "context": {"cluster": "in", "user": "sa", "namespace": namespace}}]}))
+            kube = Kube(str(path), None, self.settings.kubectl_bin, self.settings.kubectl_timeout, self.settings.max_parallel, cache_dir=str(Path(tmp) / "cache"))
+            kube.namespace = namespace
+            return self._finish(kube, f"namespace {namespace}", "in-cluster", None, "in-cluster", tmp, details={"namespace": namespace})
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
 
     def connect_demo(self) -> Connection:
         conn = Connection(self.settings, DemoKube(), "demo-cluster (fictional)", "demo", "DEMO DATA", "demo", None, demo=True)

@@ -46,6 +46,7 @@ main { padding: 24px clamp(14px, 3vw, 36px) 60px; max-width: 1280px; width: 100%
 @media (min-width: 861px) { .only-mobile { display: none !important; } }
 @media (max-width: 860px) {
   .shell { grid-template-columns: minmax(0, 1fr); } .only-mobile { display: inline-flex; }
+  .top { flex-wrap: wrap; }
   nav { position: fixed; z-index: 30; left: 0; top: 56px; width: 250px; transform: translateX(-105%); transition: transform .2s; box-shadow: var(--shadow); }
   nav.open { transform: none; }
 }
@@ -116,3 +117,13 @@ body[data-auth="out"] .shell { grid-template-columns: minmax(0, 1fr); }
 .login { max-width: 420px; margin: 7vh auto 0; }
 #session { gap: 6px; }
 @media print { .top, nav, #toasts { display: none; } .shell { display: block; } }
+
+/* charts and service map */
+[data-theme="light"] { --series: #2a78d6; } [data-theme="dark"] { --series: #3987e5; }
+.series { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; } .series-dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+.gridline { stroke: var(--border); stroke-width: 1; } .reference { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 5 4; } .cross { stroke: var(--muted); stroke-width: 1; }
+svg text.axis { fill: var(--muted); font-size: 11px; } svg text.name { fill: var(--text); font-size: 13px; font-weight: 600; } svg text.badge { fill: var(--accent-text); font-weight: 700; }
+.bar > i.ok { background: var(--series); } .bar > i.hot { background: var(--coral); }
+.map { display: block; margin: 10px; } .edge { fill: none; stroke: var(--muted); stroke-width: 1.5; opacity: .6; }
+.node { cursor: pointer; } .node rect { fill: var(--surface-2); stroke: var(--border); stroke-width: 2; } .node:hover rect, .node:focus-visible rect { stroke: var(--focus); }
+.node.ok rect { stroke: var(--mint); } .node.warn rect { stroke: var(--orange); } .node.bad rect { stroke: var(--coral); stroke-width: 3; }

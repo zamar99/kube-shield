@@ -1,0 +1,7 @@
+apiVersion: v2
+name: kubeshield
+description: Read-only security assessment, service map and monitoring for the namespace it is installed in.
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.25.0-0"

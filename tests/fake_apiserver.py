@@ -11,7 +11,7 @@ import threading
 from urllib.parse import parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from kubeshield.demo import LOGS, build
+from kubeshield.demo import LOGS, DemoKube, build
 
 # (group, version, plural, kind, namespaced, demo-key)
 TABLE = [("", "v1", "namespaces", "Namespace", False, "namespaces"), ("", "v1", "nodes", "Node", False, "nodes"), ("", "v1", "pods", "Pod", True, "pods"),
@@ -27,7 +27,7 @@ TABLE = [("", "v1", "namespaces", "Namespace", False, "namespaces"), ("", "v1", 
 CANARY = "CANARY-SECRET-VALUE-NEVER-READ"
 
 
-def make(token="good-token", forbidden=(), forbidden_ns=(), cluster_wide_pods_forbidden=False):
+def make(token="good-token", forbidden=(), forbidden_ns=(), cluster_wide_pods_forbidden=False, only_ns=None, metrics=True):
     data = build()
     for s in data["secrets"]:
         s["data"] = {"value": CANARY}
@@ -73,6 +73,15 @@ def make(token="good-token", forbidden=(), forbidden_ns=(), cluster_wide_pods_fo
                 g = m.group(1) or ""
                 return self.send(200, {"kind": "APIResourceList", "groupVersion": (g + "/v1") if g else "v1", "resources": [
                     {"name": t[2], "singularName": "", "namespaced": t[4], "kind": t[3], "verbs": ["get", "list"]} for t in TABLE if t[0] == g]})
+            m = re.fullmatch(r"/apis/metrics\.k8s\.io/v1beta1/namespaces/([^/]+)/pods", path)
+            if m:
+                if not metrics:
+                    return self.send(*status(404, "NotFound", "the server could not find the requested resource"))
+                return self.send(200, {"kind": "PodMetricsList", "items": DemoKube().pod_metrics(m.group(1))})
+            if only_ns and method == "GET":  # a Role in one namespace: nothing cluster-wide, nothing elsewhere
+                own = re.search(r"/namespaces/([^/]+)", path)
+                if path.startswith(("/api/v1/", "/apis/")) and not path.endswith("/v1") and (not own or own.group(1) != only_ns):
+                    return self.send(*status(403, "Forbidden", 'x is forbidden: User "u" cannot list resource "x" at the cluster scope'))
             m = re.fullmatch(r"/api/v1/namespaces/([^/]+)/pods/([^/]+)/log", path)
             if m:
                 if "pods/log" in state["forbidden"] or m.group(1) in forbidden_ns:

@@ -5,11 +5,11 @@ run 71 checks across 9 categories, and get findings with evidence, impact and co
 KubeShield never changes your cluster, and it will not call a cluster "secure" when it could not look.
 
 > **Status:** v1.0. Tested on macOS: unit/integration tests, a fake API server, and the Docker image with Compose (demo mode and host agent).
-> Minikube/real clusters, real GKE/AKS sign-in and Linux/Windows have **not** been exercised. See [Testing status](#testing-status).
+> The Helm install was tested on a local Minikube cluster. Real GKE/AKS sign-in and Linux/Windows have **not** been exercised. See [Testing status](#testing-status).
 
 ## Contents
 [Features](#features) · [Architecture](#architecture) · [Quick start](#quick-start) · [Connecting](#connecting-a-cluster) ·
-[Sign in and users](#sign-in-roles-and-users) · [Run it with an AI agent](#run-it-with-an-ai-agent) · [Scanning](#scanning) · [Scoring](#scoring-methodology) · [Coverage and permissions](#assessment-coverage-and-permissions) ·
+[Sign in and users](#sign-in-roles-and-users) · [Deploy with Helm](#deploy-into-a-cluster-with-helm) · [Run it with an AI agent](#run-it-with-an-ai-agent) · [Scanning](#scanning) · [Scoring](#scoring-methodology) · [Coverage and permissions](#assessment-coverage-and-permissions) ·
 [RBAC](#rbac-permissions-required) · [Configuration](#configuration) · [Security](#security-considerations) ·
 [Troubleshooting](#troubleshooting) · [Limitations](#known-limitations) · [Contributing](#development-and-contributing) · [Testing status](#testing-status)
 
@@ -21,6 +21,8 @@ KubeShield never changes your cluster, and it will not call a cluster "secure" w
 * **71 checks:** cluster/control plane, RBAC, workload and pod security, network, container images (with optional Trivy CVE scanning), secrets and ConfigMaps, nodes/kubelet, storage, Pod Security Admission. Mapped to CIS, NSA/CISA and Pod Security Standards identifiers where a mapping exists.
 * **Honest results:** every check ends as `Passed`, `Failed`, `Not assessed`, `Error` or `Skipped`. Permission-denied is never "passed".
 * **Coverage-aware score** with a visible formula; per-finding evidence, why it matters, impact, confidence, fix YAML/commands and **operational impact** of the fix.
+* **Runs inside your cluster:** a Helm chart that reads only its own namespace, scans it on start, and reports with suggested fixes. See [Deploy with Helm](#deploy-into-a-cluster-with-helm).
+* **Service map and monitoring:** Ingress → Service → workload health, and CPU, memory, pod health and restart charts for a namespace.
 * **History:** scans are stored (SQLite), compared, exported as JSON or a printable HTML report.
 * **UI:** light/dark themes (OS default, persisted), palette `#DE7272 #FFCA88 #FFF6A9 #B4E4D6`, keyboard and screen-reader friendly, responsive.
 * **Accounts and roles:** sign-in page, a one-time administrator password in the server log, and two roles: administrators do everything, viewers can only read scan reports. See [Sign in, roles and users](#sign-in-roles-and-users).
@@ -111,6 +113,37 @@ python3 -m kubeshield reset-admin                                   # local run
 | Docker route | Docker Desktop or Colima | Docker Engine + Compose plugin | Docker Desktop (WSL2) |
 | Local route | `python3` (3.9+), `kubectl` | same | Python from python.org, `kubectl.exe` on PATH |
 | GKE/AKS | `gcloud` / `az` on the host + the agent | same | same (`py agent\kubeshield_agent.py`) |
+
+## Deploy into a cluster with Helm
+The chart is in [deploy/helm/kubeshield](deploy/helm/kubeshield). Needs Helm 3+, Kubernetes 1.25+ and a registry your cluster can pull from: **no public image is published**.
+
+```bash
+docker build -t <registry>/kubeshield:1.0.0 . && docker push <registry>/kubeshield:1.0.0   # add --platform to match your nodes
+helm install kubeshield deploy/helm/kubeshield -n <namespace> --set image.repository=<registry>/kubeshield
+kubectl -n <namespace> get secret kubeshield-admin -o jsonpath='{.data.admin-password}' | base64 -d; echo
+kubectl -n <namespace> port-forward svc/kubeshield 8080:8080        # then open http://localhost:8080
+```
+On Minikube, skip the registry: `docker build -t kubeshield:1.0.0 . && minikube image load kubeshield:1.0.0`, then install without `--set image.repository`.
+
+**What you get.** At start it runs a full scan of its own namespace (again after every restart). **Overview** shows the score, priorities and a printable report with a suggested fix for each finding. **Service map** draws Ingress → Service → workload with ready counts; select a box for its findings and fixes. **Monitoring** charts CPU, memory, healthy pods and restarts, with usage against limits per pod.
+
+**Access.** A `Role` in the install namespace, never a `ClusterRole`. `get`/`list` only, plus `pods/log` for the credential scan and `metrics.k8s.io` for CPU and memory. Checks that need cluster-wide access (nodes, control plane, storage classes and so on) are `Skipped`; RBAC checks report what Roles and RoleBindings show and are otherwise `Not assessed`.
+
+| Value | Default | Meaning |
+| --- | --- | --- |
+| `auth.adminPassword` / `auth.existingSecret` | generated | first admin password (key `admin-password`); must be changed at first sign-in |
+| `scan.onStart` | `full` | `quick`, `full`, `compliance` or `""` |
+| `scan.logLines` | `1000` | log lines checked per container; `0` turns log reading off |
+| `rbac.readSecretMetadata` | `false` | enables the Secret checks, but RBAC then also allows the account to read Secret values |
+| `persistence.enabled` / `.size` | `true` / `5Gi` | accounts, history and the Trivy database (about 2 GB). `helm uninstall` deletes the chart's volume |
+| `ingress.enabled`, `.host`, `.tlsSecret` | off | TLS is required |
+| `allowedHosts` | `[]` | extra Host values, for example `localhost:9000` if you forward another port |
+
+**Good to know.**
+* CPU and memory need [metrics-server](https://github.com/kubernetes-sigs/metrics-server). Without it the page says so and shows no numbers. History is one hour, in memory. Network and disk use are not collected.
+* The map shows configuration (selectors and Ingress rules), not measured traffic.
+* CVE scanning downloads the Trivy database from the internet and cannot scan images it has no registry credentials for.
+* Anyone you give an account can see this namespace's pod names, health and findings. Run one replica only.
 
 ## Run it with an AI agent
 If you would rather have an AI coding agent (Claude Code, Codex, Cursor, Copilot agent mode and similar) install and start KubeShield on your computer, point it at [instruction.md](instruction.md). Paste this into the agent:
@@ -247,20 +280,21 @@ Image scanning uses `trivy image --image-src remote`: it reads the registry dire
 | Tests fail on Windows/macOS about `openssl` | `tests/fake_apiserver.py` needs `openssl` on PATH; those tests skip without `kubectl` only. |
 
 ## Known limitations
-* Not tested against a real cluster, a real GKE/AKS connection, Linux Docker or Windows yet (see Testing status). Treat first use as a trial.
-* One active cluster connection shared by all users; accounts have two fixed roles and no MFA/SSO; no scheduled scans, no PDF export (use the printable HTML report and "Save as PDF"), no multi-cluster dashboards. Compare works across scans of one cluster.
+* The cluster install has only been tested on a local Minikube cluster. Real GKE/AKS connections, Linux Docker and Windows are untested (see Testing status). Treat first use as a trial.
+* One active cluster connection shared by all users; accounts have two fixed roles and no MFA/SSO; no scheduled scans (an in-cluster install scans at start only), no PDF export (use the printable HTML report and "Save as PDF"), no multi-cluster dashboards. Compare works across scans of one cluster.
 * Deprecated-API detection, audit-policy content review, admission-webhook policy content, image signature verification and SELinux/AppArmor/sysctl checks are **not** implemented. IMG-004 reports "Not assessed" with what it can see.
 * Control-plane flags are only visible on self-managed clusters (kubeadm, Minikube); managed clusters need provider APIs that are out of scope.
 * Check IDs map to CIS Kubernetes Benchmark control numbers by best effort; numbering differs between benchmark versions. Verify against the version you audit with.
 * Findings per check are capped at 200 (the count is reported). Pod listing in the UI fetches the namespace list in one chunked call.
 * The built-in Kubernetes support window (`KUBESHIELD_MIN_K8S_MINOR`) is a setting you must keep current.
-* Credential detection in logs is heuristic and limited to a recent window (see [Credentials in logs](#credentials-in-logs)). It has been tested with made-up log lines and a fake API server, not against logs from a real cluster.
+* Credential detection in logs is heuristic and limited to a recent window (see [Credentials in logs](#credentials-in-logs)). It has been tested with made-up log lines, a fake API server and sample pods on Minikube, not against real application logs.
 * Heuristic checks (SEC-001/003, RB-010, RB-011, NET-005, COMP-002, ST-003...) are labelled `confidence: medium` and `verified: false` and can produce false positives.
 
 ## Development and contributing
 ```bash
-python3 -m unittest discover -s tests -t . -v      # 114 tests, standard library only
-node --check web/app.js                            # syntax check; there is no JS build
+python3 -m unittest discover -s tests -t . -v      # 126 tests, standard library only
+node --check web/app.js && node --check web/views.js   # syntax check; there is no JS build
+helm lint deploy/helm/kubeshield
 ```
 * Add a check: create a function with `@check(...)` in `kubeshield/scanners/<category>.py`. Declare the resources it reads in `needs`, `yield Violation(...)`, raise `NotAssessed(reason)` when you cannot tell. Include a `Fix` with text, YAML, commands and operational impact. Add a test in `tests/test_engine.py` that asserts the finding appears on the demo data.
 * Rules: never run a non-read kubectl verb; never read Secret values; never print values (evidence strings are redacted but do not rely on it); every new API surface needs a test in `tests/test_server.py`.
@@ -268,11 +302,13 @@ node --check web/app.js                            # syntax check; there is no J
 
 ## Testing status
 Executed on macOS (Python 3.9 and 3.12, kubectl 1.3x, Chrome headless) during development:
-* **114 unit and integration tests pass.** For log scanning: every supported key format, over 100 harmless lines that must not be flagged, no value in findings, report or database, denied/partial/over-limit behaviour, cancel, hostile input, and real `kubectl` reading logs from the fake API server (GET only, non-UTF-8 bytes included). The detection rules were tuned on lines written during development, so expect misses and false alarms on real logs. They cover the read-only guard, Secret-value protection, kubeconfig validation and credential cleanup, host-CLI argument validation and the agent API, the scan engine (permission-denied, partial data, crashing checks, cancellation, concurrency), scoring, standards mapping, and the HTTP API's session, Host and Origin handling, plus accounts: password hashing, the first-run admin, forced password change, role enforcement on every admin route (a viewer is refused each one), what viewers are not shown, sign-in throttling, session rotation, and immediate effect of disable/role/password changes.
+* **126 unit and integration tests pass.** For log scanning: every supported key format, over 100 harmless lines that must not be flagged, no value in findings, report or database, denied/partial/over-limit behaviour, cancel, hostile input, and real `kubectl` reading logs from the fake API server (GET only, non-UTF-8 bytes included). The detection rules were tuned on lines written during development, so expect misses and false alarms on real logs. They cover the read-only guard, Secret-value protection, kubeconfig validation and credential cleanup, host-CLI argument validation and the agent API, the scan engine (permission-denied, partial data, crashing checks, cancellation, concurrency), scoring, standards mapping, and the HTTP API's session, Host and Origin handling, plus accounts: password hashing, the first-run admin, forced password change, role enforcement on every admin route (a viewer is refused each one), what viewers are not shown, sign-in throttling, session rotation, and immediate effect of disable/role/password changes.
 * **Live kubectl path against a fake Kubernetes API server** (`tests/fake_apiserver.py`, TLS, bearer token): the real kubectl wrapper produces the same findings as the demo scan, sends only GET and access-review POST requests, drops a canary Secret value, falls back per namespace on cluster-wide denial and reports expired tokens. This is *not* a conformance test of Kubernetes.
 * **Sign-in and roles in a real browser** (headless Chrome driven over its debugging protocol, throwaway server on macOS): wrong password, the first-run admin password, forced password change, creating a viewer with a one-time temporary password, the viewer's reduced navigation, redirect of `#/connect` and `#/users` for a viewer, and `403` for a viewer's direct API calls. Not tried: Firefox/Safari, screen readers, a real TLS proxy.
 * **UI:** headless Chrome screenshots of overview, namespaces, scan, findings and coverage in light and dark themes and at a mobile width were inspected. There are no automated browser tests; form flows, keyboard navigation, theme persistence and screen-reader behaviour were not exercised end to end.
 
 **Docker (Colima on macOS, Docker 29):** `docker build` succeeded (kubectl and Trivy checksums verified); `docker compose up -d` runs it healthy as UID 10001 with a read-only root filesystem and loopback-only publish; kubectl v1.37.4 and Trivy 0.76.0 are present; a full demo scan through the published port completes; scan history survives `docker compose restart` (volume); from inside the container the host agent answers at `host.docker.internal:7788` (401 for a wrong token, status for the right one, using the host's real `gcloud`).
 
-**Not executed:** Minikube or any real cluster (so the live path has only been tested against the fake API server), listing or connecting to real GKE/AKS clusters (only agent reachability and local sign-in status were checked), Azure CLI (not installed), Trivy scans of real images (disabled in demo mode; only its output parser is tested), Linux Docker Engine and Windows.
+**Helm on Minikube (Kubernetes 1.37, arm64):** install, upgrade (password kept) and uninstall; the service account is refused Secrets, writes, nodes and other namespaces; the automatic scan, log credential detection, report, service map and metrics against sample workloads; viewer restrictions; behaviour without metrics-server; a second install with its own Secret, no volume and Secret metadata on; headless Chrome screenshots of the new pages in both themes and at a mobile width. Ingress was only rendered, not served.
+
+**Not executed:** any managed or production cluster, listing or connecting to real GKE/AKS clusters (only agent reachability and local sign-in status were checked), Azure CLI (not installed), Linux Docker Engine and Windows.

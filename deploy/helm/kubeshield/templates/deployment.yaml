@@ -1,0 +1,82 @@
+{{- $name := include "kubeshield.name" . }}
+{{- $hosts := concat (list "localhost:8080" "127.0.0.1:8080" (printf "%s:%v" $name .Values.service.port) (printf "%s.%s.svc:%v" $name .Release.Namespace .Values.service.port)) .Values.allowedHosts }}
+{{- if .Values.ingress.enabled }}{{ $hosts = append $hosts .Values.ingress.host }}{{ end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "kubeshield.labels" . | nindent 4 }}
+spec:
+  replicas: 1                  # SQLite and in-memory sessions: do not scale out
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "kubeshield.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "kubeshield.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true   # it reads the Kubernetes API with this token
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: kubeshield
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: KUBESHIELD_IN_CLUSTER, value: "true"}
+            - {name: KUBESHIELD_PORT, value: "8080"}
+            - {name: KUBESHIELD_SCAN_ON_START, value: {{ .Values.scan.onStart | quote }}}
+            - {name: KUBESHIELD_LOG_LINES, value: {{ .Values.scan.logLines | quote }}}
+            - {name: KUBESHIELD_METRICS_INTERVAL, value: {{ .Values.metricsInterval | quote }}}
+            - {name: KUBESHIELD_ALLOWED_HOSTS, value: {{ join "," $hosts | quote }}}
+            {{- if .Values.ingress.enabled }}
+            - {name: KUBESHIELD_PUBLIC_ORIGIN, value: {{ printf "https://%s" .Values.ingress.host | quote }}}
+            {{- end }}
+            - {name: KUBESHIELD_ADMIN_PASSWORD_FILE, value: /secrets/admin-password}
+          readinessProbe:
+            httpGet: {path: /, port: http, httpHeaders: [{name: Host, value: "localhost:8080"}]}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /, port: http, httpHeaders: [{name: Host, value: "localhost:8080"}]}
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+            - {name: admin, mountPath: /secrets, readOnly: true}
+      volumes:
+        - name: admin
+          secret: {secretName: {{ include "kubeshield.secretName" . }}, defaultMode: 0440}
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim: {claimName: {{ .Values.persistence.existingClaim | default $name }}}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {sizeLimit: 256Mi}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

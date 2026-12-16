@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, discovery, report, standards
+from . import __version__, discovery, monitor, report, standards
 from .auth import Accounts, AuthError, public_user
 from .config import Settings
 from .connections import ConnectError, ConnectionManager
@@ -25,7 +25,7 @@ from .store import Store
 
 log = logging.getLogger("kubeshield")
 WEB = Path(__file__).resolve().parent.parent / "web"
-STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript"), "/theme.js": ("theme.js", "text/javascript"),
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript"), "/views.js": ("views.js", "text/javascript"), "/theme.js": ("theme.js", "text/javascript"),
           "/styles.css": ("styles.css", "text/css"), "/favicon.svg": ("favicon.svg", "image/svg+xml")}
 MAX_BODY = 2 * 1024 * 1024
 SCAN_ID = re.compile(r"^[0-9a-f]{12}$")
@@ -37,7 +37,7 @@ class ApiError(AuthError):
 
 SESSION_IDLE = 12 * 3600  # seconds without a request before a session expires
 # Handlers a read-only "viewer" may call. Everything else needs the admin role, so a new route is admin-only until listed here.
-VIEWER_OK = {"config", "logout", "change_password", "checks", "scan_list", "scan_get", "scan_findings", "scan_compliance", "compare"}
+VIEWER_OK = {"config", "logout", "change_password", "checks", "scan_list", "scan_get", "scan_findings", "scan_compliance", "compare", "monitor_get", "topology_get"}
 PUBLIC = {"config", "login"}  # reachable without signing in (config reveals nothing until you do)
 # A user who must change a temporary password may only do this.
 PASSWORD_CHANGE_ONLY = {"config", "logout", "change_password"}
@@ -49,6 +49,7 @@ class App:
         self.store = store or Store(settings.db_path)
         self.conns = ConnectionManager(settings)
         self.engine = Engine(settings, self.store)
+        self.monitor = monitor.Monitor(settings.metrics_interval)
         self.accounts = Accounts(self.store)
         self.sessions = {}
         self._cache = {}
@@ -132,6 +133,7 @@ class App:
             return {"version": __version__, "authenticated": False}
         conn = self.conns.current
         out = {"version": __version__, "authenticated": True, "user": public_user(user), "categories": CATEGORIES,
+               "in_cluster": self.settings.in_cluster,
                "profiles": {k: v["label"] for k, v in PROFILES.items()}, "min_k8s_minor": self.settings.min_k8s_minor}
         if user["role"] == "admin":
             out.update({"tools": {"kubectl": bool(shutil.which(self.settings.kubectl_bin)), "trivy": bool(shutil.which(self.settings.trivy_bin))},
@@ -217,6 +219,28 @@ class App:
         offset = max(int(q.get("offset", "0") or 0), 0)
         return self.cached(("pods", ns, q.get("q", ""), q.get("status", ""), offset, limit), 10,
                            lambda c: discovery.pods(c.collector, ns, q.get("q", "")[:100], q.get("status", "")[:40], offset, limit))
+
+    # ---- live views of one namespace
+    def _view_namespace(self, req):
+        conn = self.conns.require()
+        only = getattr(conn.collector, "namespace", None)
+        ns = req.query.get("namespace") or only or ""
+        if not re.fullmatch(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", ns) or (only and ns != only):
+            raise ApiError("Invalid namespace.")
+        if req.user["role"] != "admin" and not only:  # viewers never browse an operator-connected cluster
+            raise ApiError("Your account is read-only. Ask an administrator.", 403, "forbidden")
+        return conn, ns
+
+    def monitor_get(self, req, body=None):
+        conn, ns = self._view_namespace(req)
+        return {"demo": conn.demo, **self.monitor.view(conn, ns)}
+
+    def topology_get(self, req, body=None):
+        _, ns = self._view_namespace(req)
+        return {"demo": self.conns.current.demo, **self.cached(("topology", ns), 10, lambda c: monitor.topology(c.collector, ns))}
+
+    def incluster_connect(self, req, body):
+        return {"connection": self.conns.connect_in_cluster().info()}
 
     def permissions(self, req, body=None):
         return {"items": self.cached("permissions", 60, lambda c: discovery.permissions(c.collector))}
@@ -308,7 +332,8 @@ ROUTES = [
     ("POST", r"/api/connect/kubeconfig/inspect", "kubeconfig_inspect", True), ("POST", r"/api/connect/kubeconfig", "kubeconfig_connect", True),
     ("GET", r"/api/connect/host-status", "host_status", False), ("POST", r"/api/connect/clusters", "cloud_clusters", True),
     ("POST", r"/api/connect/cloud", "cloud_connect", True), ("POST", r"/api/connect/demo", "demo_connect", True),
-    ("POST", r"/api/disconnect", "disconnect", True), ("GET", r"/api/cluster", "cluster", False),
+    ("POST", r"/api/connect/in-cluster", "incluster_connect", True), ("GET", r"/api/monitor", "monitor_get", False),
+    ("GET", r"/api/topology", "topology_get", False), ("POST", r"/api/disconnect", "disconnect", True), ("GET", r"/api/cluster", "cluster", False),
     ("GET", r"/api/namespaces", "namespaces", False), ("GET", r"/api/pods", "pods", False), ("GET", r"/api/permissions", "permissions", False),
     ("GET", r"/api/checks", "checks", False), ("POST", r"/api/scans", "scan_start", True), ("GET", r"/api/scans", "scan_list", False),
     ("GET", r"/api/scans/(?P<id>[^/]+)", "scan_get", False), ("GET", r"/api/scans/(?P<id>[^/]+)/findings", "scan_findings", False),
@@ -463,6 +488,37 @@ def banner(title, password, note):
     print(f"\n{bar}\n  {title}\n  Username: admin\n  Password: {password}\n  {note}\n{bar}\n", flush=True)
 
 
+def in_cluster_start(app: App, stop: threading.Event):
+    """Connect with the service account, run the first scan, then keep sampling metrics."""
+    for attempt in range(10):  # the service account token or the API may not be ready at once
+        try:
+            conn = app.conns.connect_in_cluster()
+            break
+        except Exception as e:
+            log.warning("cannot reach the cluster yet: %s", redact(str(e)))
+            if stop.wait(min(30, 2 ** attempt)):
+                return
+    else:
+        log.error("giving up connecting to the cluster; sign in and reconnect on the Connect page")
+        return
+    if app.settings.scan_on_start:
+        try:
+            scan = app.engine.start(conn, app.settings.scan_on_start)
+            log.info("started the %s scan of %s (id %s)", scan.profile, conn.name, scan.id)
+        except ValueError as e:
+            log.error("could not start the first scan: %s", e)
+    while True:
+        current = app.conns.current
+        only = getattr(current.collector, "namespace", None) if current else None
+        if only:
+            try:
+                app.monitor.view(current, only)
+            except Exception as e:
+                log.warning("metrics sample failed: %s", redact(str(e)))
+        if stop.wait(app.settings.metrics_interval):
+            return
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", stream=sys.stdout)
     logging.getLogger().handlers[0].addFilter(RedactingFilter())
@@ -474,7 +530,7 @@ def main():
     if sys.argv[1:]:
         sys.exit("Usage: python -m kubeshield [reset-admin]")
     server = make_server(settings)
-    first_run = server.app.accounts.bootstrap()
+    first_run = server.app.accounts.bootstrap(settings.admin_password)
     if first_run:  # printed directly, not through logging: it must reach `docker compose logs` untouched by the redaction filter
         banner("KubeShield first-run setup: sign in with this administrator account", first_run,
                "Shown once. You must change it at first sign-in. Lost it? Run: python -m kubeshield reset-admin")
@@ -482,6 +538,8 @@ def main():
     if settings.host not in ("127.0.0.1", "localhost") and not settings.public_origin.startswith("https://"):
         log.warning("Listening on %s over plain HTTP: sign-in passwords are not encrypted in transit. Publish the port only to "
                     "localhost (the compose file does this) or put a TLS-terminating proxy in front and set KUBESHIELD_PUBLIC_ORIGIN.", settings.host)
+    if settings.in_cluster:
+        threading.Thread(target=in_cluster_start, args=(server.app, threading.Event()), daemon=True, name="in-cluster").start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
