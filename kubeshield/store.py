@@ -1,5 +1,6 @@
 """SQLite persistence for scan history. Findings contain redacted evidence only."""
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -12,6 +13,11 @@ class Store:
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
+        if path != ":memory:":
+            try:
+                os.chmod(path, 0o600)  # also tightens a database made by an earlier version
+            except OSError:
+                pass  # not the owner: leave it as the operator set it up
         self.lock = threading.Lock()
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, cluster_id TEXT, cluster_name TEXT, source TEXT,

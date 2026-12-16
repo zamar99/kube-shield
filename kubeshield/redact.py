@@ -11,8 +11,11 @@ _PATTERNS = [
 ]
 
 
+MAX_TEXT = 8000  # errors, log lines and evidence; some patterns are quadratic and object fields can be a megabyte
+
+
 def redact(text) -> str:
-    text = str(text)
+    text = str(text)[:MAX_TEXT]
     for pattern in _PATTERNS:
         text = pattern.sub(lambda m: (m.group(1) if m.groups() else "") + "[REDACTED]", text)
     return text

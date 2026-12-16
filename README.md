@@ -108,7 +108,7 @@ Managing users (administrators): open **Users**, enter a username, choose a role
 
 How it is enforced. The server checks the role on every request: a route is administrator-only unless it is explicitly on the viewer allow-list, so a new endpoint is closed to viewers by default. The UI hides what a viewer cannot use, but hiding is only cosmetic. Viewers also never receive connection details (context names, method, provider internals) in API responses. Changes to a user (disable, delete, role, password) apply to their open sessions immediately.
 
-Passwords and sessions. Passwords are hashed with PBKDF2-HMAC-SHA256 (600,000 iterations, per-user random salt), 10 to 128 characters. Repeated failed sign-ins for a username are throttled (8 per 5 minutes). A new session id is issued at every sign-in; sessions expire after 12 hours without use and end at **Sign out**, and changing your password ends your other sessions. Sign-in events and user changes are written to the server log (never passwords).
+Passwords and sessions. Passwords are hashed with PBKDF2-HMAC-SHA256 (600,000 iterations, per-user random salt), 10 to 128 characters. Failed sign-ins are throttled per 5 minutes: 8 for one account from one address, 50 from one address, 100 for one account. Very repetitive and very common passwords are refused. A new session id is issued at every sign-in; sessions expire after 12 hours without use (24 hours at most) and end at **Sign out**, and changing your password ends your other sessions. Sign-in events and user changes are written to the server log (never passwords).
 
 Over the network. By default the server speaks plain HTTP and the compose file publishes the port on `127.0.0.1` only, so passwords never leave your machine. If you want other people to sign in remotely, put a TLS-terminating reverse proxy in front, add its host name to `KUBESHIELD_ALLOWED_HOSTS` and set `KUBESHIELD_PUBLIC_ORIGIN=https://your.host` (this also marks the cookie `Secure`). That proxy setup has been covered by unit tests only, not tried with a real proxy.
 
@@ -182,6 +182,7 @@ The chart creates a `Role` in the install namespace, never a `ClusterRole`. It g
 | `metricsInterval` | `15` | seconds between CPU and memory samples |
 | `persistence.enabled`, `.size`, `.storageClass`, `.existingClaim` | `true`, `5Gi` | accounts, history and the Trivy database (about 2 GB) |
 | `ingress.enabled`, `.className`, `.host`, `.tlsSecret` | off | publishes the UI; TLS is required |
+| `networkPolicy.enabled`, `.from` | `true`, `[]` | blocks other pods from the UI unless Ingress or a non-ClusterIP Service is used; `from` lists peers to allow |
 | `allowedHosts` | `[]` | extra Host values the server accepts |
 | `resources` | 100m and 256Mi requested, 1 CPU and 1536Mi limit | image CVE scanning needs the most memory |
 
@@ -199,6 +200,7 @@ helm uninstall kubeshield -n <namespace>
 * CVE scanning downloads the Trivy database from the internet and cannot scan images it has no registry credentials for.
 * The pod needs to reach the Kubernetes API. A NetworkPolicy that blocks egress will stop it.
 * A scan that starts while other pods are still starting can miss their logs. Run it again once they are up.
+* With `persistence.enabled=false`, a restart brings back the first password from the Secret.
 * Anyone you give an account can see this namespace's pod names, health and findings.
 * Run one replica only.
 
@@ -322,7 +324,7 @@ All via environment variables (see [.env.example](.env.example)).
 | `KUBESHIELD_ADMIN_PASSWORD_FILE` | empty | File holding the first admin password, which is then never printed |
 | `KUBESHIELD_METRICS_INTERVAL` | `15` | Seconds between CPU and memory samples in a cluster |
 | `KUBESHIELD_KUBECTL` / `TRIVY` | `kubectl` / `trivy` | Binary names or paths |
-| `TRIVY_USERNAME` / `TRIVY_PASSWORD` | empty | Private registry credentials for Trivy (kept in `.env`, never committed) |
+| `TRIVY_USERNAME` / `TRIVY_PASSWORD` | empty | Private registry credentials for Trivy, sent only to registries in `KUBESHIELD_TRUSTED_REGISTRIES` (kept in `.env`, never committed) |
 
 Image scanning uses `trivy image --image-src remote`: it reads the registry directly and does not pull images into a Docker daemon. KubeShield does not handle registry credentials itself.
 
@@ -332,6 +334,10 @@ Image scanning uses `trivy image --image-src remote`: it reads the registry dire
 * Local web hardening: loopback bind by default, Host allow-list, same-origin `Origin` check and JSON content type on writes, HttpOnly SameSite=Strict session cookie, strict CSP without inline scripts, per-session rate limits, 2 MiB body cap, every UI string inserted with `textContent`.
 * Accounts: salted PBKDF2 password hashes in SQLite, role checks on every request with default-deny for non-viewer routes, forced change of temporary passwords, sign-in throttling and immediate effect of account changes (see [Sign in, roles and users](#sign-in-roles-and-users)). There is no MFA, SSO or password-expiry policy, and all users share the one cluster connection an administrator makes. Do not expose the port over plain HTTP on a shared network.
 * Container: non-root user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, loopback-only publish. The Helm pod is also non-root with a read-only root filesystem and no capabilities, and is reachable only inside the cluster unless you enable Ingress.
+* Cluster content is untrusted. Anyone who can run a pod controls its image name, settings and log lines. Image names are validated before Trivy sees them, registry passwords go only to trusted registries, pattern matching has time and size limits, and the UI renders everything as text.
+* The server accepts at most 128 connections, 30 seconds to deliver a request, 4 KiB from anyone not signed in and 4 password checks at once. If you expose the UI, still put a proxy with its own limits in front.
+* The Helm chart adds a NetworkPolicy that blocks other pods from the UI (`kubectl port-forward` still works). It needs a network plugin that enforces policies.
+* Some things are left to you. Whoever can read the server log (or, with Helm, the Secret) can read the first admin password, so sign in and change it straight away. With `persistence.enabled=false`, accounts are recreated from that Secret at every restart. The database and exported reports are not encrypted.
 * The scanned data is sensitive. Findings include resource names and evidence strings. The history database in `data/` and exported reports should be handled accordingly.
 * Report vulnerabilities privately to the repository owner.
 
@@ -339,7 +345,7 @@ Image scanning uses `trivy image --image-src remote`: it reads the registry dire
 | Symptom | Fix |
 | --- | --- |
 | I cannot find the admin password | Look at the top of `docker compose logs kubeshield` (it is printed only on the very first start). If it is gone, run `docker compose exec kubeshield python -m kubeshield reset-admin`. |
-| `Too many failed attempts` | Wait about 5 minutes. The limit is per username. |
+| `Too many failed attempts` | Wait about 5 minutes. Behind a proxy or Docker, all users can share one address. |
 | A user says they are signed out / see "forbidden" | Sessions end when their account is disabled, their password changes, or after 12 idle hours. Viewers get "forbidden" on anything outside the reports by design. |
 | `Host header not allowed` | Open the URL that appears in `KUBESHIELD_ALLOWED_HOSTS` (default `localhost:8080` or `127.0.0.1:8080`). |
 | Context is "not usable" | Exec-plugin contexts need the GKE/AKS tab; file-path contexts need `--flatten`. |
@@ -347,7 +353,7 @@ Image scanning uses `trivy image --image-src remote`: it reads the registry dire
 | Agent not reachable | Start `python agent/kubeshield_agent.py`; Linux Docker needs `--bind 172.17.0.1`; verify `KUBESHIELD_AGENT_URL`. |
 | `The agent rejected the token` | Copy the token the agent printed at its latest start into `.env` and restart KubeShield. |
 | Many "Not assessed" | Open **Coverage**; apply the read-only RBAC or accept that managed clusters hide control-plane flags. |
-| CVE checks "Not assessed" | Install Trivy (bundled in Docker). Private images need `TRIVY_USERNAME/PASSWORD`. |
+| CVE checks "Not assessed" | Install Trivy (bundled in Docker). Private images need `TRIVY_USERNAME/PASSWORD` and their registry in `KUBESHIELD_TRUSTED_REGISTRIES`. |
 | Docker build/pull fails with `x509: certificate signed by unknown authority` | Your network intercepts TLS. Add your corporate CA to the Docker VM's trust store (this happened on the dev machine until the network changed). |
 | Pod shows `ImagePullBackOff` | Check `image.repository` and `image.tag`, and add a pull secret for a private registry. |
 | Pod shows `exec format error` | The image was built for the wrong CPU type. Rebuild with `--platform`. |
@@ -368,7 +374,7 @@ Image scanning uses `trivy image --image-src remote`: it reads the registry dire
 
 ## Development and contributing
 ```bash
-python3 -m unittest discover -s tests -t . -v      # 126 tests, standard library only
+python3 -m unittest discover -s tests -t . -v      # 144 tests, standard library only
 node --check web/app.js && node --check web/views.js   # syntax check; there is no JS build
 helm lint deploy/helm/kubeshield
 ```
@@ -378,7 +384,7 @@ helm lint deploy/helm/kubeshield
 
 ## Testing status
 Executed on macOS (Python 3.9 and 3.12, kubectl 1.3x, Chrome headless) during development:
-* 126 unit and integration tests pass. For log scanning: every supported key format, over 100 harmless lines that must not be flagged, no value in findings, report or database, denied/partial/over-limit behaviour, cancel, hostile input, and real `kubectl` reading logs from the fake API server (GET only, non-UTF-8 bytes included). The detection rules were tuned on lines written during development, so expect misses and false alarms on real logs. They cover the read-only guard, Secret-value protection, kubeconfig validation and credential cleanup, host-CLI argument validation and the agent API, the scan engine (permission-denied, partial data, crashing checks, cancellation, concurrency), scoring, standards mapping, and the HTTP API's session, Host and Origin handling, plus accounts: password hashing, the first-run admin, forced password change, role enforcement on every admin route (a viewer is refused each one), what viewers are not shown, sign-in throttling, session rotation, and immediate effect of disable/role/password changes.
+* 144 unit and integration tests pass. For log scanning: every supported key format, over 100 harmless lines that must not be flagged, no value in findings, report or database, denied/partial/over-limit behaviour, cancel, hostile input, and real `kubectl` reading logs from the fake API server (GET only, non-UTF-8 bytes included). The detection rules were tuned on lines written during development, so expect misses and false alarms on real logs. They cover the read-only guard, Secret-value protection, kubeconfig validation and credential cleanup, host-CLI argument validation and the agent API, the scan engine (permission-denied, partial data, crashing checks, cancellation, concurrency), scoring, standards mapping, and the HTTP API's session, Host and Origin handling, plus accounts: password hashing, the first-run admin, forced password change, role enforcement on every admin route (a viewer is refused each one), what viewers are not shown, sign-in throttling, session rotation, and immediate effect of disable/role/password changes.
 * Live kubectl path against a fake Kubernetes API server (`tests/fake_apiserver.py`, TLS, bearer token): the real kubectl wrapper produces the same findings as the demo scan, sends only GET and access-review POST requests, drops a canary Secret value, falls back per namespace on cluster-wide denial and reports expired tokens. This is *not* a conformance test of Kubernetes.
 * Sign-in and roles in a real browser (headless Chrome driven over its debugging protocol, throwaway server on macOS): wrong password, the first-run admin password, forced password change, creating a viewer with a one-time temporary password, the viewer's reduced navigation, redirect of `#/connect` and `#/users` for a viewer, and `403` for a viewer's direct API calls. Not tried: Firefox/Safari, screen readers, a real TLS proxy.
 * UI: headless Chrome screenshots of overview, namespaces, scan, findings and coverage in light and dark themes and at a mobile width were inspected. There are no automated browser tests; form flows, keyboard navigation, theme persistence and screen-reader behaviour were not exercised end to end.
@@ -386,5 +392,7 @@ Executed on macOS (Python 3.9 and 3.12, kubectl 1.3x, Chrome headless) during de
 Docker (Colima on macOS, Docker 29): `docker build` succeeded (kubectl and Trivy checksums verified); `docker compose up -d` runs it healthy as UID 10001 with a read-only root filesystem and loopback-only publish; kubectl v1.37.4 and Trivy 0.76.0 are present; a full demo scan through the published port completes; scan history survives `docker compose restart` (volume); from inside the container the host agent answers at `host.docker.internal:7788` (401 for a wrong token, status for the right one, using the host's real `gcloud`).
 
 Helm on Minikube (Kubernetes 1.37, arm64): install, upgrade (password kept) and uninstall; the service account is refused Secrets, writes, nodes and other namespaces; the automatic scan, log credential detection, report, service map and metrics against sample workloads; viewer restrictions; behaviour without metrics-server; a second install with its own Secret, no volume and Secret metadata on; headless Chrome screenshots of the new pages in both themes and at a mobile width. Ingress was only rendered, not served.
+
+Security review: each weakness found (parallel and flushable sign-in throttling, lockout of the admin by a stranger, registry passwords sent to any registry, pathological log and ConfigMap patterns, stalled connections) was reproduced, fixed and covered in `tests/test_hardening.py`. The hardened image ran a real CVE scan under the Compose restrictions. On Minikube with Calico the NetworkPolicy blocked another pod while port-forward worked, an upgrade from the previous chart kept the password, and hostile pods did not stall a scan. This was a review by the author's assistant, not an independent penetration test.
 
 Not executed: any managed or production cluster, listing or connecting to real GKE/AKS clusters (only agent reachability and local sign-in status were checked), Azure CLI (not installed), Linux Docker Engine and Windows.

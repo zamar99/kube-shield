@@ -1,6 +1,7 @@
 """Container image supply-chain checks, plus optional Trivy vulnerability scanning."""
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -8,6 +9,9 @@ from ..redact import redact
 from ..registry import Fix, NotAssessed, Violation, check, containers, violation
 
 SC = "NSA-CISA: Supply chain"
+# A pod's image field is free text written by whoever can create pods: it must not reach Trivy looking like a flag or URL.
+IMAGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,511}(@sha256:[A-Fa-f0-9]{64})?")
+CREDENTIAL_VARS = ("TRIVY_USERNAME", "TRIVY_PASSWORD", "TRIVY_REGISTRY_TOKEN")
 
 
 def parse_image(ref: str):
@@ -86,15 +90,30 @@ def signatures(ctx):
 
 
 # ------------------------------------------------------------------ Trivy
+def _trivy_env(settings, image):
+    """Registry credentials go only to registries the operator listed as trusted. Trivy would otherwise send them to
+    whatever host an image name points at, including one an attacker controls."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KUBESHIELD_")}
+    if parse_image(image)[0].lower() not in {t.lower() for t in settings.trusted_registries}:
+        for name in CREDENTIAL_VARS:
+            env.pop(name, None)
+    # Trivy unpacks its database (hundreds of MB) in TMPDIR: the container's small /tmp cannot hold it
+    env["TMPDIR"] = os.path.abspath(os.path.join(settings.data_dir, "trivy-tmp"))
+    os.makedirs(env["TMPDIR"], exist_ok=True)
+    return env
+
+
 def trivy_scan(settings, image):
     """Run Trivy against the registry (no docker pull). Returns parsed JSON; raises NotAssessed on tool problems."""
     if not shutil.which(settings.trivy_bin):
         raise NotAssessed("Trivy is not installed. Install it or use the Docker image that bundles it.")
+    if "://" in image or not IMAGE_REF.fullmatch(image):
+        return {"error": "not a valid image reference"}
     try:
         done = subprocess.run([settings.trivy_bin, "image", "--quiet", "--format", "json", "--scanners", "vuln",
                                "--image-src", "remote", "--timeout", "300s",
-                               "--cache-dir", os.path.join(settings.data_dir, "trivy-cache"), image],
-                              capture_output=True, text=True, timeout=330)
+                               "--cache-dir", os.path.join(settings.data_dir, "trivy-cache"), "--", image],
+                              capture_output=True, text=True, timeout=330, env=_trivy_env(settings, image))
     except subprocess.TimeoutExpired:
         return {"error": "timed out"}
     if done.returncode != 0:

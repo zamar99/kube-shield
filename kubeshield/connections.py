@@ -44,6 +44,10 @@ class ConnectError(Exception):
         self.code, self.status = code, status
 
 
+# The agent is on this machine: an HTTP(S)_PROXY in the environment must not receive its bearer token.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class AgentClient:
     """Talks to kubeshield_agent.py on the host. Same interface as LocalHost."""
 
@@ -57,7 +61,7 @@ class AgentClient:
                                      headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
                                      method="POST" if body is not None else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with DIRECT.open(req, timeout=timeout) as resp:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as e:
             try:

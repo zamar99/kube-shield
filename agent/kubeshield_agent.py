@@ -30,6 +30,7 @@ from kubeshield.redact import RedactingFilter  # noqa: E402
 log = logging.getLogger("kubeshield.agent")
 HOST = LocalHost()
 MAX_BODY = 4096
+MIN_TOKEN = 24
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -96,8 +97,14 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger().handlers[0].addFilter(RedactingFilter())
+    token = os.environ.get("KUBESHIELD_AGENT_TOKEN", "")
+    if token and len(token) < MIN_TOKEN:
+        sys.exit(f"KUBESHIELD_AGENT_TOKEN must be at least {MIN_TOKEN} characters: it can obtain access to your clusters.")
+    if args.bind in ("0.0.0.0", "::", ""):
+        print("WARNING: listening on every interface. Anyone on your network can reach the agent, over unencrypted HTTP. "
+              "Use the default, or on Linux the docker0 address.", file=sys.stderr, flush=True)
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
-    server.token = os.environ.get("KUBESHIELD_AGENT_TOKEN") or secrets.token_urlsafe(32)
+    server.token = token or secrets.token_urlsafe(32)
     print(f"KubeShield agent listening on http://{args.bind}:{args.port}")
     print(f"Agent token (put in .env as KUBESHIELD_AGENT_TOKEN): {server.token}", flush=True)
     try:

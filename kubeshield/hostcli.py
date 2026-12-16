@@ -27,7 +27,7 @@ PATTERNS = {
     "gke_cluster": re.compile(r"^[a-z]([-a-z0-9]{0,38}[a-z0-9])?$"),
     "location": re.compile(r"^[a-z]+-[a-z]+[0-9]+(-[a-z])?$"),
     "subscription": re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"),
-    "resource_group": re.compile(r"^[\w.()-]{1,90}$"),
+    "resource_group": re.compile(r"^(?!-)[\w.()-]{1,90}$"),
     "aks_cluster": re.compile(r"^[A-Za-z0-9]([\w-]{0,61}[A-Za-z0-9])?$"),
 }
 
@@ -39,7 +39,7 @@ class HostCLIError(Exception):
 
 
 def valid(kind: str, value) -> str:
-    if not isinstance(value, str) or not PATTERNS[kind].match(value):
+    if not isinstance(value, str) or not PATTERNS[kind].fullmatch(value):
         raise HostCLIError(f"Invalid {kind.replace('_', ' ')}.", "invalid_argument")
     return value
 

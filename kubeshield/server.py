@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import secrets
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -28,6 +30,10 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript"), "/views.js": ("views.js", "text/javascript"), "/theme.js": ("theme.js", "text/javascript"),
           "/styles.css": ("styles.css", "text/css"), "/favicon.svg": ("favicon.svg", "image/svg+xml")}
 MAX_BODY = 2 * 1024 * 1024
+MAX_ANONYMOUS_BODY = 4096  # a sign-in form is tiny
+MAX_CONNECTIONS = 128
+REQUEST_DEADLINE = 30  # seconds to deliver a whole request; a per-read timeout alone lets a trickling client stay for ever
+MAX_SESSIONS = 2000
 SCAN_ID = re.compile(r"^[0-9a-f]{12}$")
 
 
@@ -36,6 +42,7 @@ class ApiError(AuthError):
 
 
 SESSION_IDLE = 12 * 3600  # seconds without a request before a session expires
+SESSION_MAX = 24 * 3600  # and however busy it is, a session ends after this
 # Handlers a read-only "viewer" may call. Everything else needs the admin role, so a new route is admin-only until listed here.
 VIEWER_OK = {"config", "logout", "change_password", "checks", "scan_list", "scan_get", "scan_findings", "scan_compliance", "compare", "monitor_get", "topology_get"}
 PUBLIC = {"config", "login"}  # reachable without signing in (config reveals nothing until you do)
@@ -59,7 +66,8 @@ class App:
     def session(self, sid):
         with self._lock:
             sess = self.sessions.get(sid)
-            if sess and time.monotonic() - sess["seen"] > SESSION_IDLE:
+            now = time.monotonic()
+            if sess and (now - sess["seen"] > SESSION_IDLE or now - sess["born"] > SESSION_MAX):
                 del self.sessions[sid]
                 sess = None
             if sess:
@@ -69,8 +77,8 @@ class App:
     def new_session(self, user=None):
         sid = secrets.token_urlsafe(24)
         with self._lock:
-            self.sessions[sid] = {"uid": user["id"] if user else None, "stamp": user["pw_stamp"] if user else None, "hits": [], "seen": time.monotonic()}
-            if len(self.sessions) > 200:  # bound memory; evict anonymous sessions first so a flood of page loads cannot sign people out
+            self.sessions[sid] = {"uid": user["id"] if user else None, "stamp": user["pw_stamp"] if user else None, "hits": [], "seen": time.monotonic(), "born": time.monotonic()}
+            if len(self.sessions) > MAX_SESSIONS:  # bound memory; evict anonymous sessions first so a flood of page loads cannot sign people out
                 self.sessions.pop(next((k for k, v in self.sessions.items() if v["uid"] is None and k != sid), next(iter(self.sessions))))
         return sid
 
@@ -109,7 +117,9 @@ class App:
             return hit[1]
         value = producer(conn)
         with self._lock:
-            self._cache = {k: v for k, v in self._cache.items() if k[0] == conn.id}
+            self._cache = {k: v for k, v in self._cache.items() if k[0] == conn.id and time.monotonic() - v[0] < 60}
+            if len(self._cache) > 200:  # search text is part of the key
+                self._cache.clear()
             self._cache[full] = (time.monotonic(), value)
         return value
 
@@ -143,7 +153,7 @@ class App:
 
     # ---- accounts
     def login(self, req, body):
-        user = self.accounts.authenticate(body.get("username", ""), body.get("password", ""))
+        user = self.accounts.authenticate(body.get("username", ""), body.get("password", ""), req.client_address[0])
         self.end_session(req.sid)  # a fresh session id on every sign-in (no session fixation)
         req.new_sid = self.new_session(user)
         return {"user": public_user(user)}
@@ -344,7 +354,24 @@ ROUTES = [
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "KubeShield"
+    sys_version = ""  # do not advertise the Python version
     timeout = 20  # a silent client (browser preconnect) must not block a worker forever
+
+    def setup(self):
+        super().setup()
+        self.deadline = threading.Timer(REQUEST_DEADLINE, self._hang_up)
+        self.deadline.daemon = True
+        self.deadline.start()
+
+    def _hang_up(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish(self):
+        self.deadline.cancel()
+        super().finish()
 
     def log_message(self, fmt, *args):
         log.debug("%s", fmt % args)
@@ -353,13 +380,16 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, status, body: bytes, ctype, extra=()):
         self.send_response(status)
         headers = {"Content-Type": ctype, "Content-Length": str(len(body)), "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-                   "Referrer-Policy": "no-referrer",
+                   "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+                   "Cross-Origin-Resource-Policy": "same-origin", "Cross-Origin-Opener-Policy": "same-origin",
                    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"}
         for k, v in extra:  # Set-Cookie may repeat; everything else overrides the default
             if k == "Set-Cookie":
                 self.send_header(k, v)
             else:
                 headers[k] = v
+        if self.server.app.settings.public_origin.startswith("https://"):
+            headers["Strict-Transport-Security"] = "max-age=31536000"
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
@@ -392,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self, method):
         app: App = self.server.app
         url = urlparse(self.path)
+        if method == "GET":
+            self.deadline.cancel()  # the request is complete; answering may legitimately take longer
         if not self._host_ok():
             return self._json(403, {"error": "Host header not allowed. Add it to KUBESHIELD_ALLOWED_HOSTS.", "code": "bad_host"})
         extra = []
@@ -431,7 +463,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.user and self.user["role"] != "admin" and name not in VIEWER_OK:
             return self._json(403, {"error": "Your account is read-only. Ask an administrator.", "code": "forbidden"})
         try:
-            args = [self] + ([match["id"]] if match.groupdict() else []) + ([self._body()] if has_body else [])
+            args = [self] + ([match["id"]] if match.groupdict() else [])
+            if has_body:
+                args.append(self._body(MAX_BODY if self.user else MAX_ANONYMOUS_BODY))
+            self.deadline.cancel()
             data = getattr(app, name)(*args)
             self._json(200, data, [self._cookie_header(self.new_sid)] if self.new_sid else ())
         except AuthError as e:
@@ -448,9 +483,9 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("unhandled error on %s", url.path)
             self._json(500, {"error": "Internal error.", "code": "internal"})
 
-    def _body(self):
+    def _body(self, limit):
         size = int(self.headers.get("Content-Length", "0") or 0)
-        if not 0 <= size <= MAX_BODY:
+        if not 0 <= size <= limit:
             raise ApiError("Request body too large.", 413, "too_large")
         data = json.loads(self.rfile.read(size) or b"{}")
         if not isinstance(data, dict):
@@ -463,6 +498,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": "Sign in required.", "code": "login_required"})
         if user["must_change"]:
             return self._json(403, {"error": "Change your temporary password first.", "code": "password_change_required"})
+        if not app.allow(sess):
+            return self._json(429, {"error": "Too many requests.", "code": "rate_limited"})
         parts = url.path.split("/")
         try:
             meta, results, findings = app.scan_data(parts[3])
@@ -473,12 +510,31 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps({"scan": meta, "results": results, "findings": findings}, indent=2).encode()
             return self._send(200, body, "application/json", [("Content-Disposition", f'attachment; filename="kubeshield-{parts[3]}.json"')])
         self._send(200, report.render(meta, results, findings).encode(), "text/html; charset=utf-8",
-                   [("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")])
+                   [("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")])
+
+
+class Server(ThreadingHTTPServer):
+    """One thread per connection, but never more than MAX_CONNECTIONS of them."""
+    daemon_threads = True
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            return self.shutdown_request(request)
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 def make_server(settings: Settings, app: App = None) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((settings.host, settings.port), Handler)
-    server.daemon_threads = True
+    server = Server((settings.host, settings.port), Handler)
     server.app = app or App(settings)
     return server
 
@@ -520,6 +576,7 @@ def in_cluster_start(app: App, stop: threading.Event):
 
 
 def main():
+    os.umask(0o077)  # the database holds password hashes and findings
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", stream=sys.stdout)
     logging.getLogger().handlers[0].addFilter(RedactingFilter())
     settings = Settings.from_env()

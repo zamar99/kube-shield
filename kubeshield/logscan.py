@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import re
-from typing import Iterator, List, NamedTuple
+import time
+from typing import Iterator, List, NamedTuple, Tuple
 
 from .detector import words
 
@@ -53,9 +54,11 @@ SHAPES = [(label, needle, re.compile(rx), digit) for label, needle, rx, digit in
 ANSI = re.compile(r"\x1b\[[0-9;]{0,20}[A-Za-z]")
 
 # name = value / "name": "value" / name: value. The name's last word(s) decide whether it is a credential.
-PAIR = re.compile(r"""(?<![\w.-])-{0,2}["']?(?P<field>[A-Za-z_][\w.-]{0,100})["']?(?P<sep>[ \t]{0,3}(?:=>|:=|[:=])[ \t]{0,3})"""
-                  r"""(?=(?:"(?P<double>[^"\r\n]{0,4096})"|'(?P<single>[^'\r\n]{0,4096})'|(?P<bare>[^\s,;{}\[\]()"'<>|]{1,4096})))""")
-# the value is matched in a lookahead so pairs can overlap: in "dump: db_password=x" the second pair must still be seen
+PAIR = re.compile(r"""(?<![\w.-])-{0,2}["']?(?P<field>[A-Za-z_][\w.-]{0,100})["']?(?P<sep>[ \t]{0,3}(?:=>|:=|[:=])[ \t]{0,3})""")
+VALUE = re.compile(r""""(?P<double>[^"\r\n]{0,4096})"|'(?P<single>[^'\r\n]{0,4096})'|(?P<bare>[^\s,;{}\[\]()"'<>|]{1,4096})""")
+# PAIR stops at the separator so pairs can overlap: in "dump: db_password=x" the second pair must still be seen.
+# The value is read only for credential-like names: reading it for every "a=" made a hostile line quadratic.
+MAX_CREDENTIAL_PAIRS = 200
 LAST_WORD = {"password", "passwd", "passphrase", "pwd", "pass", "secret", "token", "apikey", "secretkey", "accesskey", "privatekey",
              "credential", "credentials", "authtoken", "accesstoken", "clientsecret"}
 LAST_TWO = {"api_key", "secret_key", "access_key", "private_key", "account_key", "auth_key", "signing_key", "encryption_key"}
@@ -126,11 +129,20 @@ def _pairs(line: str) -> Iterator[tuple]:
         except (ValueError, RecursionError):
             pass
     for text in (line, line.replace('\\"', '"')) if '\\"' in line else (line,):  # also JSON escaped inside JSON
-        for m in PAIR.finditer(text):
+        read = 0
+        for match in PAIR.finditer(text):
+            if not _credential_field(match["field"]):
+                continue
+            m = VALUE.match(text, match.end())
+            if not m:
+                continue
+            read += 1
+            if read > MAX_CREDENTIAL_PAIRS:
+                break
             value = next(x for x in (m["double"], m["single"], m["bare"]) if x is not None)
             if m["bare"] is not None:  # "a=1&b=2" is two pairs, but "p&ss" is one password
                 value = re.split(r"&(?=[\w.%-]{1,50}=)", value, maxsplit=1)[0]
-            yield m["field"], value, "=" in m["sep"] or m["bare"] is None
+            yield match["field"], value, "=" in match["sep"] or m["bare"] is None
 
 
 def _basic_is_real(value: str) -> bool:
@@ -181,4 +193,16 @@ def scan_line(line: str) -> List[tuple]:
 
 
 def scan_text(text: str) -> List[Hit]:
-    return [Hit(tier, label, n) for n, line in enumerate(text.splitlines(), 1) for tier, label in scan_line(line)]
+    return scan_text_within(text, 0)[0]
+
+
+def scan_text_within(text: str, seconds: float) -> Tuple[List[Hit], bool]:
+    """(hits, finished). Newest lines first, so a log crafted to be slow to scan cannot stall the server: after
+    `seconds` the rest is left unread and the caller reports the gap."""
+    deadline = time.monotonic() + seconds if seconds else None
+    lines, hits = text.splitlines(), []
+    for n in range(len(lines), 0, -1):
+        if deadline and time.monotonic() > deadline:
+            return hits[::-1], False
+        hits += [Hit(tier, label, n) for tier, label in reversed(scan_line(lines[n - 1]))]
+    return hits[::-1], True

@@ -17,7 +17,11 @@ ITERATIONS = 600_000
 ROLES = ("admin", "viewer")
 USERNAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
 ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no look-alike characters (0/o, 1/l/i)
-MAX_FAILS, FAIL_WINDOW = 8, 300  # failed sign-ins per username per 5 minutes
+FAIL_WINDOW = 300
+# attempts per window: one address against one account, one address overall, one account from anywhere
+MAX_FAILS, MAX_FAILS_ADDRESS, MAX_FAILS_ACCOUNT = 8, 50, 100
+HASH_SLOTS = 4  # password hashes computed at once, so a flood of sign-ins cannot take every core
+COMMON_PASSWORDS = {"password123", "password1234", "1234567890", "qwertyuiop", "administrator", "kubernetes1", "kubeshield1", "changeme123"}
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
 
 
@@ -55,10 +59,19 @@ def check_password_policy(password: str, username: str) -> None:
         raise AuthError(f"Password must be {MIN_PASSWORD} to {MAX_PASSWORD} characters.", 400, "weak_password")
     if password.lower() == username.lower():
         raise AuthError("Password must not be the same as the username.", 400, "weak_password")
+    if len(set(password)) < 5 or password.lower() in COMMON_PASSWORDS:
+        raise AuthError("That password is too easy to guess.", 400, "weak_password")
 
 
 def public_user(u: dict) -> dict:
     return {k: u[k] for k in ("id", "username", "role", "disabled", "must_change", "created", "last_login")}
+
+
+def _serialised(fn):
+    def locked(self, *args, **kwargs):
+        with self.admin_lock:
+            return fn(self, *args, **kwargs)
+    return locked
 
 
 class Accounts:
@@ -66,6 +79,8 @@ class Accounts:
         self.store = store
         self.fails = {}
         self.lock = threading.Lock()
+        self.slots = threading.BoundedSemaphore(HASH_SLOTS)
+        self.admin_lock = threading.RLock()  # user changes are check-then-write: two at once must not remove the last admin
 
     # ---- first run / recovery
     def bootstrap(self, preset: str = ""):
@@ -90,44 +105,65 @@ class Accounts:
         return password
 
     # ---- sign-in
-    def _throttle(self, key, record=False):
+    def _attempt(self, limits):
+        """Count the attempt BEFORE the password is checked, so parallel guesses cannot all slip under the limit.
+        Returns the time stamp to hand to _forget when the password turns out to be right."""
         now = time.monotonic()
         with self.lock:
-            if len(self.fails) > 1000:
-                self.fails.clear()
-            recent = [t for t in self.fails.get(key, []) if now - t < FAIL_WINDOW]
-            if record:
-                recent.append(now)
-            elif len(recent) >= MAX_FAILS:
+            if len(self.fails) > 5000:  # bound memory without ever dropping a live lockout wholesale
+                self.fails = {k: v for k, v in self.fails.items() if v and now - v[-1] < FAIL_WINDOW}
+                while len(self.fails) > 5000:
+                    del self.fails[min(self.fails, key=lambda k: self.fails[k][-1])]
+            recent = {key: [t for t in self.fails.get(key, []) if now - t < FAIL_WINDOW] for key, _ in limits}
+            if any(len(recent[key]) >= limit for key, limit in limits):
                 raise AuthError("Too many failed attempts. Wait a few minutes and try again.", 429, "locked")
-            self.fails[key] = recent
+            for key, _ in limits:
+                self.fails[key] = recent[key] + [now]
+        return now
 
-    def authenticate(self, username, password) -> dict:
+    def _forget(self, limits, stamp):
+        with self.lock:
+            self.fails.pop(limits[0][0], None)  # this address and account start afresh
+            for key, _ in limits[1:]:
+                if stamp in self.fails.get(key, []):
+                    self.fails[key].remove(stamp)
+
+    def _hashed(self, fn, *args):
+        if not self.slots.acquire(timeout=10):
+            raise AuthError("The server is busy. Try again in a moment.", 429, "busy")
+        try:
+            return fn(*args)
+        finally:
+            self.slots.release()
+
+    def authenticate(self, username, password, address="") -> dict:
         name = str(username).strip().lower()
+        if not USERNAME.match(name):
+            name = ""  # never store or log attacker-sized strings
         password = str(password)
-        self._throttle(name)
+        limits = [(("pair", name, address), MAX_FAILS), (("address", address), MAX_FAILS_ADDRESS), (("account", name), MAX_FAILS_ACCOUNT)]
+        stamp = self._attempt(limits)
         user = self.store.get_user(name) if name else None
         if user and len(password) <= MAX_PASSWORD:
-            ok = verify_password(password, user["pw_hash"])
+            ok = self._hashed(verify_password, password, user["pw_hash"])
         else:  # same cost for unknown users, so response time does not reveal which usernames exist
-            hashlib.pbkdf2_hmac("sha256", password[:MAX_PASSWORD].encode(), b"x" * 16, ITERATIONS)
+            self._hashed(hashlib.pbkdf2_hmac, "sha256", password[:MAX_PASSWORD].encode(), b"x" * 16, ITERATIONS)
             ok = False
         if not ok or user["disabled"]:
-            self._throttle(name, record=True)
             log.warning("failed sign-in for %s", f"user '{user['username']}'" if user else "an unknown user")
             raise AuthError("Wrong username or password.", 401, "invalid_credentials")
-        with self.lock:
-            self.fails.pop(name, None)
+        self._forget(limits, stamp)
         self.store.touch_login(user["id"])
         log.info("sign-in: %s (%s)", user["username"], user["role"])
         return self.store.get_user_by_id(user["id"])
 
     # ---- self service
     def change_password(self, user, current, new) -> dict:
-        self._throttle(user["username"])
-        if not verify_password(str(current), user["pw_hash"]):
-            self._throttle(user["username"], record=True)
+        limits = [(("change", user["username"]), MAX_FAILS)]
+        stamp = self._attempt(limits)
+        if not self._hashed(verify_password, str(current), user["pw_hash"]):
             raise AuthError("Current password is wrong.", 401, "invalid_credentials")
+        self._forget(limits, stamp)
         new = str(new)
         check_password_policy(new, user["username"])
         if new == str(current):
@@ -147,6 +183,7 @@ class Accounts:
         if target["role"] == "admin" and not target["disabled"] and self.store.active_admins() <= 1:
             raise AuthError("Keep at least one active administrator.", 409, "last_admin")
 
+    @_serialised
     def create(self, actor, username, role, password=None):
         name = str(username).strip().lower()
         if not USERNAME.match(name):
@@ -164,6 +201,7 @@ class Accounts:
         log.info("user created: %s (%s) by %s", name, role, actor["username"])
         return public_user(self.store.get_user(name)), generated
 
+    @_serialised
     def update(self, actor, username, role=None, disabled=None) -> dict:
         target = self._target(username)
         changes = {}
@@ -183,6 +221,7 @@ class Accounts:
             log.info("user updated: %s %s by %s", target["username"], changes, actor["username"])
         return public_user(self.store.get_user_by_id(target["id"]))
 
+    @_serialised
     def reset_password(self, actor, username) -> str:
         target = self._target(username)
         password = generate_password()
@@ -190,6 +229,7 @@ class Accounts:
         log.info("password reset: %s by %s", target["username"], actor["username"])
         return password
 
+    @_serialised
     def delete(self, actor, username) -> None:
         target = self._target(username)
         if target["id"] == actor["id"]:

@@ -31,6 +31,13 @@ service:
   type: ClusterIP
   port: 8080
 
+# Blocks other pods from reaching the UI. `kubectl port-forward` still works. With ingress or a non-ClusterIP
+# Service the port is left open. To allow your own clients, list NetworkPolicy peers in `from`.
+# Needs a network plugin that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
+  from: []
+
 # Host header values accepted besides localhost, 127.0.0.1 and the Service name (for example a different port-forward port).
 allowedHosts: []
 

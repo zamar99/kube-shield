@@ -3,11 +3,12 @@ kind of credential, the field name, the pod and the line numbers."""
 from concurrent.futures import ThreadPoolExecutor
 
 from ..kube import Denied, KubeError, Unauthorized
-from ..logscan import scan_text
+from ..logscan import scan_text_within
 from ..registry import Fix, NotAssessed, Violation, check, owner_of
 
 PODS_PER_WORKLOAD = 3
 LIMIT_BYTES = 4 * 1024 * 1024
+SCAN_SECONDS = 5  # pattern matching time per log read
 MISSING = ("get", "pods/log")
 
 
@@ -54,7 +55,7 @@ def _collect(ctx):
         ns, kind, name, pod, container, restarted = target
         if ctx.stop():
             return target, "stopped", [], False
-        hits, truncated = [], False
+        hits, truncated, finished = [], False, True
         for previous in ((False, True) if restarted else (False,)):
             try:
                 text = ctx.snap.logs(ns, pod, container, lines, LIMIT_BYTES, previous)
@@ -67,8 +68,10 @@ def _collect(ctx):
                     continue
                 return target, "error", [], False
             truncated |= len(text.encode("utf-8", "replace")) >= LIMIT_BYTES
-            hits += [(previous, h) for h in scan_text(text)]
-        return target, "ok", hits, truncated
+            found, done = scan_text_within(text, SCAN_SECONDS)
+            finished &= done
+            hits += [(previous, h) for h in found]
+        return target, "ok" if finished else "slow", hits, truncated
 
     with ThreadPoolExecutor(ctx.settings.max_parallel) as pool:
         results = list(pool.map(read, picked))
@@ -76,7 +79,7 @@ def _collect(ctx):
     notes = []
     if over_budget > 0:
         notes.append(f"{over_budget} container(s) beyond KUBESHIELD_LOG_MAX_CONTAINERS were not read")
-    for status, text in (("denied", "log access denied"), ("error", "logs could not be read"), ("stopped", "scan stopped before reading")):
+    for status, text in (("denied", "log access denied"), ("error", "logs could not be read"), ("slow", "log was too slow to scan in full"), ("stopped", "scan stopped before reading")):
         if status in outcome:
             notes.append(f"{text} for {outcome.count(status)} container(s)")
     if any(t for *_, t in results):
@@ -89,7 +92,7 @@ def _scan(ctx, tier):
         raise NotAssessed("Log scanning is disabled (KUBESHIELD_LOG_LINES=0).")
     results, notes = ctx.snap.memo("logscan", lambda: _collect(ctx))
     outcomes = {status for _, status, _, _ in results}
-    if results and "ok" not in outcomes:
+    if results and not outcomes & {"ok", "slow"}:
         if outcomes == {"denied"}:
             raise NotAssessed("Permission denied reading pod logs.", [MISSING])
         raise NotAssessed("No container log could be read: " + "; ".join(notes))
@@ -97,7 +100,7 @@ def _scan(ctx, tier):
 
     found = {}  # one finding per workload container, merging replicas
     for (ns, kind, name, pod, container, _), status, hits, _ in results:
-        if status != "ok":
+        if status not in ("ok", "slow"):
             continue
         ctx.evaluated += 1
         for previous, hit in hits:

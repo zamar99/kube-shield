@@ -22,6 +22,7 @@ api_url signing_algorithm refresh_interval http_status request_path
 
 
 def words(field):
+    field = field[-200:]  # names can be huge in a hostile object; the last words are the ones that matter
     field = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", field)
     separated = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", field)
     tokens = re.findall(r"[a-z]+", separated.lower())
@@ -47,44 +48,55 @@ def sensitive(field):
     return sum(weights.get(word, 0) for word in words(field)) >= math.log(1.5)
 
 
-PAIR = re.compile(
-    r"""(?<![\w.-])["']?(?P<field>[A-Za-z_][\w.-]{0,127})["']?\s*[:=](?=\s*"""
-    r"""(?:"(?P<double>[^"\r\n]*)"|'(?P<single>[^'\r\n]*)'|(?P<bare>[^\s,;{}\[\]"']+)))"""
-)
-BEARER = re.compile(r"""(?i)\bBearer[ \t]+([a-z0-9._~+/-]+=*)(?=$|[\s,"';}\]])""")
+# The value is read only after the name looks sensitive, so a large hostile ConfigMap stays linear.
+PAIR = re.compile(r"""(?<![\w.-])["']?(?P<field>[A-Za-z_][\w.-]{0,127})["']?\s{0,16}[:=]\s{0,16}""")
+VALUE = re.compile(r""""(?P<double>[^"\r\n]{0,4096})"|'(?P<single>[^'\r\n]{0,4096})'|(?P<bare>[^\s,;{}\[\]"']{1,4096})""")
+BEARER = re.compile(r"""(?i)\bBearer[ \t]{1,16}([a-z0-9._~+/-]{1,4096}=*)(?=$|[\s,"';}\]])""")
 MASK = re.compile(r"(?i)(?:\*+|x{3,}|\[?redacted\]?|<[^>]+>|\$[\w{}]+|null|none)")
 
 
-def json_fields(record):
+def json_fields(record, depth=0):
+    if depth > 30:
+        return
     if isinstance(record, dict):
         for key, value in record.items():
             if isinstance(value, str):
                 yield key, value
             else:
-                yield from json_fields(value)
+                yield from json_fields(value, depth + 1)
     elif isinstance(record, list):
         for item in record:
-            yield from json_fields(item)
+            yield from json_fields(item, depth + 1)
 
 
-def candidates(line):
+def _text_fields(line):
+    for match in PAIR.finditer(line):
+        if sensitive(match["field"]):
+            value = VALUE.match(line, match.end())
+            if value:
+                yield match["field"], next(v for v in value.groups() if v is not None)
+
+
+def _found(line):
     try:
         record = json.loads(line) if line.lstrip().startswith(("{", "[")) else None
     except (ValueError, RecursionError):
         record = None
-    if isinstance(record, (dict, list)):
-        fields = json_fields(record)
-    else:
-        fields = ((match["field"], next(v for v in match.groups()[1:] if v is not None))
-                  for match in PAIR.finditer(line))
-
-    values = set()
+    fields = json_fields(record) if isinstance(record, (dict, list)) else _text_fields(line)
     for field, value in fields:
         if sensitive(field):
             bearer = BEARER.fullmatch(value)
             if bearer:
                 value = bearer[1]
-            if value.lower() != "bearer":
-                values.add(value)
-    values.update(match[1] for match in BEARER.finditer(line))
-    return {value for value in values if value and not MASK.fullmatch(value)}
+            if value and value.lower() != "bearer" and not MASK.fullmatch(value):
+                yield value
+    for match in BEARER.finditer(line):
+        if not MASK.fullmatch(match[1]):
+            yield match[1]
+
+
+def candidates(line):
+    """The first credential-like value in the text, as a set (empty when there is none). Callers only ask whether
+    there is one, and stopping there bounds the work on hostile input."""
+    first = next(_found(line), None)
+    return set() if first is None else {first}

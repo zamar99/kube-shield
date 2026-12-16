@@ -42,6 +42,7 @@ Residual risks, stated plainly:
 
 * Traffic between container and agent is plain HTTP on loopback (or the Docker bridge on Linux). Anyone who can
   read that traffic on your machine (root) already owns the machine. Do not expose the agent port beyond localhost/bridge.
+* Never bind the agent to `0.0.0.0`. A token you set yourself must be at least 24 characters.
 * Whoever has the agent token can obtain a cluster access token for any cluster your logged-in account can reach.
   Treat the token like a password. It changes at every agent start (set `KUBESHIELD_AGENT_TOKEN` to pin it).
 * AKS: only clusters with Microsoft Entra ID authentication are supported. Local-account clusters use long-lived client

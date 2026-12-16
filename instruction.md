@@ -124,7 +124,7 @@ chmod 600 "$HOME/kubeshield-kubeconfig.yaml"
 ### 5.3 GKE or AKS through the host agent (Docker route only)
 1. The person signs in on this computer: `gcloud auth login` or `az login` (you cannot do this for them).
 2. Generate a token and keep it out of chat output: `openssl rand -hex 24`. Put it in `.env` as `KUBESHIELD_AGENT_TOKEN=...` (edit the file; do not echo the value).
-3. Start the agent in the background and remember its PID: `KUBESHIELD_AGENT_TOKEN=<token> python3 agent/kubeshield_agent.py --bind 0.0.0.0` (on Linux Docker Engine use `--bind 172.17.0.1`). Details: `docs/host-agent.md`.
+3. Start the agent in the background and remember its PID: `KUBESHIELD_AGENT_TOKEN=<token> python3 agent/kubeshield_agent.py` (on Linux Docker Engine add `--bind 172.17.0.1`; never use `0.0.0.0`, which offers cluster access to the whole network). Details: `docs/host-agent.md`.
 4. `docker compose up -d --force-recreate` (a plain restart does not re-read `.env`).
 5. UI: **Connect → Google Cloud (GKE)** or **Azure (AKS)** → pick the cluster → **Connect**.
 
