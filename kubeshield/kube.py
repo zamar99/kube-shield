@@ -21,6 +21,10 @@ from typing import Dict, List, Optional, Sequence
 from .redact import redact
 
 NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+_N = r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?"
+# The only API paths `get --raw` may request. Anything else (for example /api/v1/secrets) is refused.
+RAW_PATHS = re.compile(rf"/version|/readyz\?verbose|/api/v1/nodes/{_N}/proxy/configz|"
+                       rf"/api/v1/namespaces/{_N}/pods/{_N}/log\?container={_N}&tailLines=\d{{1,6}}&limitBytes=\d{{1,9}}(&previous=true)?")
 
 # kind -> (kubectl resource, namespaced)
 RESOURCES = {
@@ -112,6 +116,9 @@ class Kube:
             raise KubeError("Blocked: only read-only kubectl operations are allowed.")
         if any(a in ("-f", "--filename", "--edit", "-w", "--watch") for a in args):
             raise KubeError("Blocked kubectl flag.")
+        if any(a.startswith("--raw") for a in args):
+            if not (len(args) == 3 and tuple(args[:2]) == ("get", "--raw") and RAW_PATHS.fullmatch(args[2])):
+                raise KubeError("Blocked: that raw API path is not on the read allow-list.")
         if args[0] == "get":
             names = [a for a in args[1:] if not a.startswith("-")]
             if names and any(part.split(".")[0] in ("secret", "secrets") for part in names[0].split(",")) and SECRET_JSONPATH not in args:
@@ -133,7 +140,7 @@ class Kube:
         for attempt in range(3):
             with self._sem:
                 try:
-                    done = subprocess.run(cmd, capture_output=True, text=True, env=self._env(),
+                    done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=self._env(),
                                           timeout=timeout or self.timeout + 10)
                 except FileNotFoundError:
                     raise KubeError("kubectl was not found. Install kubectl or use the Docker image.")
@@ -223,6 +230,12 @@ class Kube:
         if not NAME_RE.match(node):
             raise KubeError("Invalid node name.")
         return json.loads(self.run("get", "--raw", f"/api/v1/nodes/{node}/proxy/configz")).get("kubeletconfig", {})
+
+    def logs(self, namespace: str, pod: str, container: str, lines: int, limit_bytes: int, previous: bool = False) -> str:
+        if not all(NAME_RE.match(x) for x in (namespace, pod, container)):
+            raise KubeError("Invalid pod or container name.")
+        path = f"/api/v1/namespaces/{namespace}/pods/{pod}/log?container={container}&tailLines={int(lines)}&limitBytes={int(limit_bytes)}"
+        return self.run("get", "--raw", path + ("&previous=true" if previous else ""))
 
     def can_i(self, verb: str, resource: str, all_namespaces: bool = True) -> Optional[bool]:
         args = ["auth", "can-i", verb, resource] + (["--all-namespaces"] if all_namespaces else [])

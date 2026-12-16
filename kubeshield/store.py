@@ -1,7 +1,9 @@
 """SQLite persistence for scan history. Findings contain redacted evidence only."""
 import json
+import secrets
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -18,7 +20,10 @@ class Store:
         CREATE TABLE IF NOT EXISTS findings(scan_id TEXT, fid TEXT, check_id TEXT, severity TEXT, category TEXT,
             namespace TEXT, data TEXT);
         CREATE INDEX IF NOT EXISTS f_scan ON findings(scan_id);
-        CREATE INDEX IF NOT EXISTS s_cluster ON scans(cluster_id, started);""")
+        CREATE INDEX IF NOT EXISTS s_cluster ON scans(cluster_id, started);
+        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, pw_hash TEXT NOT NULL,
+            role TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0, must_change INTEGER NOT NULL DEFAULT 1,
+            pw_stamp TEXT NOT NULL, created TEXT NOT NULL, last_login TEXT);""")
 
     def save(self, scan):
         with self.lock, self.db:
@@ -61,3 +66,63 @@ class Store:
         with self.lock, self.db:
             for t in ("scans", "results", "findings"):
                 self.db.execute(f"DELETE FROM {t} WHERE {'id' if t == 'scans' else 'scan_id'}=?", (scan_id,))
+
+    # ---- users (password hashes never leave the server; see auth.public_user)
+    _USER_COLS = "id,username,pw_hash,role,disabled,must_change,pw_stamp,created,last_login"
+
+    @staticmethod
+    def _user(r):
+        if not r:
+            return None
+        u = dict(zip(("id", "username", "pw_hash", "role", "disabled", "must_change", "pw_stamp", "created", "last_login"), r))
+        u["disabled"], u["must_change"] = bool(u["disabled"]), bool(u["must_change"])
+        return u
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def count_users(self):
+        with self.lock:
+            return self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+    def active_admins(self):
+        with self.lock:
+            return self.db.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND disabled=0").fetchone()[0]
+
+    def get_user(self, username):
+        with self.lock:
+            return self._user(self.db.execute(f"SELECT {self._USER_COLS} FROM users WHERE username=?", (username,)).fetchone())
+
+    def get_user_by_id(self, uid):
+        with self.lock:
+            return self._user(self.db.execute(f"SELECT {self._USER_COLS} FROM users WHERE id=?", (uid,)).fetchone())
+
+    def list_users(self):
+        with self.lock:
+            return [self._user(r) for r in self.db.execute(f"SELECT {self._USER_COLS} FROM users ORDER BY username")]
+
+    def add_user(self, username, pw_hash, role, must_change=True):
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO users(username,pw_hash,role,must_change,pw_stamp,created) VALUES(?,?,?,?,?,?)",
+                            (username, pw_hash, role, int(must_change), secrets.token_hex(8), self._now()))
+
+    def set_password(self, uid, pw_hash, must_change):
+        """A new pw_stamp ends every other session of this user."""
+        with self.lock, self.db:
+            self.db.execute("UPDATE users SET pw_hash=?, must_change=?, pw_stamp=? WHERE id=?", (pw_hash, int(must_change), secrets.token_hex(8), uid))
+
+    def update_user(self, uid, role=None, disabled=None):
+        with self.lock, self.db:
+            if role is not None:
+                self.db.execute("UPDATE users SET role=? WHERE id=?", (role, uid))
+            if disabled is not None:
+                self.db.execute("UPDATE users SET disabled=? WHERE id=?", (int(disabled), uid))
+
+    def touch_login(self, uid):
+        with self.lock, self.db:
+            self.db.execute("UPDATE users SET last_login=? WHERE id=?", (self._now(), uid))
+
+    def delete_user(self, uid):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM users WHERE id=?", (uid,))

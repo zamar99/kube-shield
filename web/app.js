@@ -24,7 +24,8 @@ const clear = el => { el.replaceChildren(); return el; };
 const SEVS = ['critical', 'high', 'medium', 'low', 'info'];
 const SEV_LABEL = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low', info: 'Informational' };
 const STATUS = { passed: ['✓', 'Passed'], failed: ['✕', 'Failed'], not_assessed: ['◌', 'Not assessed'], error: ['!', 'Error'], skipped: ['–', 'Skipped'] };
-const state = { config: null, conn: null, included: null, scanId: null, poll: null };
+const state = { config: null, conn: null, user: null, included: null, scanId: null, poll: null, pageDemo: false };
+const isAdmin = () => state.user?.role === 'admin';
 
 async function api(path, body) {
   const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
@@ -41,7 +42,9 @@ function toast(msg, kind = '') {
 }
 function fail(e) {
   if (e.code === 'no_session') return location.reload();
-  if (e.code === 'login_required') return showLogin();
+  if (e.code === 'login_required') return showLogin('Your session ended. Please sign in again.');
+  if (e.code === 'password_change_required') return showChangePassword(true);
+  if (e.code === 'forbidden') { toast(e.message, 'err'); location.hash = '#/overview'; return; }
   if (e.code === 'credentials_expired' || e.code === 'not_connected') { state.conn = null; renderNav(); toast(e.message, 'err'); location.hash = '#/connect'; return; }
   toast(e.message, 'err');
 }
@@ -67,9 +70,11 @@ function copyable(text) {
     h('button', { class: 'btn small', 'aria-label': 'Copy to clipboard', onclick: async () => { try { await navigator.clipboard.writeText(text); toast('Copied'); } catch (e) { toast('Copy failed. Select the text manually.', 'warn'); } } }, 'Copy'));
 }
 const skeleton = (n = 4) => h('div', { 'aria-busy': 'true', 'aria-label': 'Loading' }, Array.from({ length: n }, () => h('div', { class: 'skeleton' })));
+const forRole = adminText => isAdmin() ? adminText : 'No scan report is available yet. An administrator needs to run a scan.';
+const runScanLink = () => isAdmin() ? runScanLink() : null;
 const empty = (icon, title, text, action) => h('div', { class: 'empty' }, h('div', { class: 'big', 'aria-hidden': 'true' }, icon), h('h2', {}, title), h('p', {}, text), action);
 const banner = (kind, ...kids) => h('div', { class: 'banner ' + kind, role: kind === 'err' ? 'alert' : null }, ...kids);
-const demoBanner = () => state.conn?.demo ? banner('demo', 'DEMO MODE: every object on this page is fictional sample data, not a real cluster. Findings come from the real scanners running on that sample data.') : null;
+const demoBanner = () => (state.conn?.demo || (state.pageDemo && ['overview', 'findings', 'coverage'].includes(route()))) ? banner('demo', 'DEMO MODE: every object on this page is fictional sample data, not a real cluster. Findings come from the real scanners running on that sample data.') : null;
 
 // ---------------------------------------------------------------- charts (inline SVG, colours via CSS tokens)
 const SEV_VAR = { critical: '--sev-critical', high: '--sev-high', medium: '--sev-medium', low: '--sev-low', info: '--sev-info' };
@@ -111,17 +116,24 @@ function trend(points) {  // points: [{x:label, y:score}] oldest first
 }
 
 // ---------------------------------------------------------------- shell: nav, theme, router
-const NAV = [['connect', '🔌', 'Connect'], ['overview', '📊', 'Overview'], ['namespaces', '🗂️', 'Namespaces'], ['pods', '📦', 'Pods'], ['scan', '🛡️', 'Scan'], ['findings', '🔎', 'Findings'], ['coverage', '✅', 'Coverage'], ['history', '🕘', 'History']];
-function route() { return (location.hash.replace(/^#\//, '') || 'connect').split('?')[0]; }
+const NAV = [['connect', '🔌', 'Connect', true], ['overview', '📊', 'Overview'], ['namespaces', '🗂️', 'Namespaces', true], ['pods', '📦', 'Pods', true], ['scan', '🛡️', 'Scan', true], ['findings', '🔎', 'Findings'], ['coverage', '✅', 'Coverage'], ['history', '🕘', 'History'], ['users', '👥', 'Users', true]];
+const ADMIN_PAGES = new Set(NAV.filter(n => n[3]).map(n => n[0]));
+function route() { return (location.hash.replace(/^#\//, '') || (isAdmin() ? 'connect' : 'overview')).split('?')[0]; }
 function renderNav() {
   const cur = route();
-  clear($('#nav')).append(...NAV.map(([id, icon, label]) => {
-    const locked = !state.conn && id !== 'connect';
+  clear($('#nav')).append(...NAV.filter(n => isAdmin() || !n[3]).map(([id, icon, label]) => {
+    const locked = isAdmin() && !state.conn && !['connect', 'users'].includes(id);
     return h('a', { href: '#/' + id, 'aria-current': cur === id ? 'page' : null, 'aria-disabled': locked ? 'true' : null, tabindex: locked ? '-1' : null }, h('span', { 'aria-hidden': 'true' }, icon), label);
   }));
   const pill = $('#conn-pill');
-  pill.hidden = !state.conn;
+  pill.hidden = !state.conn || !isAdmin();
   if (state.conn) pill.textContent = `${state.conn.demo ? 'DEMO · ' : ''}${state.conn.name}`;
+}
+function renderSession() {
+  const box = $('#session'); box.hidden = !state.user; if (!state.user) return;
+  clear(box).append(h('span', { class: 'chip ' + (isAdmin() ? 'coral' : 'mint'), title: isAdmin() ? 'Administrator: full access' : 'Viewer: can read scan reports only' }, `👤 ${state.user.username} · ${state.user.role}`),
+    h('button', { class: 'btn small ghost', onclick: () => showChangePassword(false) }, 'Password'),
+    h('button', { class: 'btn small', onclick: guard(async () => { await api('/logout', {}); location.hash = ''; location.reload(); }) }, 'Sign out'));
 }
 function applyTheme(t, persist) {
   document.documentElement.dataset.theme = t;
@@ -133,11 +145,12 @@ async function render() {
   clearInterval(state.poll);
   renderNav();
   $('#nav').classList.remove('open'); $('#menu').setAttribute('aria-expanded', 'false');
-  const main = clear($('#main')); const id = route();
-  if (!state.conn && id !== 'connect') { location.hash = '#/connect'; return; }
+  const main = clear($('#main')); const id = route(); state.pageDemo = false;
+  if (!isAdmin() && ADMIN_PAGES.has(id)) { location.hash = '#/overview'; return; }
+  if (isAdmin() && !state.conn && !['connect', 'users'].includes(id)) { location.hash = '#/connect'; return; }
   main.append(skeleton());
-  const page = PAGES[id] || PAGES.connect;
-  try { const body = await page(); clear(main).append(...[demoBanner(), body].filter(Boolean)); } catch (e) { clear(main); fail(e); main.append(banner('err', e.message)); }
+  const page = PAGES[id] || (isAdmin() ? PAGES.connect : PAGES.overview);
+  try { const body = await page(); clear(main).append(...[demoBanner(), body].filter(Boolean)); } catch (e) { clear(main); fail(e); if (!['login_required', 'password_change_required'].includes(e.code)) main.append(banner('err', e.message)); }
   main.focus({ preventScroll: true });
 }
 
@@ -271,6 +284,7 @@ function dashboard(scan, history) {
 
 // ---------------------------------------------------------------- page: overview
 async function overviewPage() {
+  if (!isAdmin()) return viewerOverview();
   const [c, hist] = await Promise.all([api('/cluster'), api('/scans')]);
   const done = hist.items.find(x => ['completed', 'partial'].includes(x.status));
   const nodesBad = c.nodes.total - c.nodes.ready;
@@ -286,9 +300,20 @@ async function overviewPage() {
       h('thead', {}, h('tr', {}, ['Node', 'Ready', 'Roles', 'Kubelet', 'Runtime', 'Pressure'].map(x => h('th', {}, x)))),
       h('tbody', {}, c.nodes.items.map(n => h('tr', {}, h('td', {}, n.name), h('td', {}, n.ready ? h('span', { class: 'chip mint' }, '✓ Ready') : h('span', { class: 'chip coral' }, '✕ Not ready')), h('td', {}, n.roles.join(', ') || '—'), h('td', {}, n.kubelet), h('td', {}, n.runtime), h('td', {}, n.pressure.join(', ') || 'none')))))) : null,
     h('h2', {}, 'Latest security assessment'));
-  if (!done) body.append(empty('🛡️', 'No scans yet', 'Run a scan to see your security score, findings and recommendations.', h('a', { class: 'btn primary', href: '#/scan' }, 'Run a scan')));
+  if (!done) body.append(empty('🛡️', 'No scans yet', forRole('Run a scan to see your security score, findings and recommendations.'), runScanLink()));
   else { const full = await api('/scans/' + done.id); body.append(h('p', { class: 'muted small' }, `${done.profile} scan · ${when(done.started)} · ${done.status}`), dashboard(full, hist.items)); }
   return body;
+}
+
+async function viewerOverview() {  // viewers see the latest report only: no live cluster calls, no connection details
+  const hist = await api('/scans'); const done = hist.items.find(x => ['completed', 'partial'].includes(x.status));
+  if (!done) return empty('🛡️', 'No scans yet', forRole(''));
+  state.pageDemo = done.source === 'demo';
+  const full = await api('/scans/' + done.id);
+  return h('div', { class: 'stack' }, h('h1', {}, 'Overview'),
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { class: 'grow' }, done.cluster_name || 'Cluster'), h('span', { class: 'chip' }, '👁 Read-only access')),
+      h('p', { class: 'small muted' }, `Latest report: ${done.profile} scan · ${when(done.started)} · ${done.status}`)),
+    dashboard(full, hist.items));
 }
 
 // ---------------------------------------------------------------- page: namespaces
@@ -393,11 +418,13 @@ async function scanPage() {
 const qparam = k => new URLSearchParams(location.hash.split('?')[1] || '').get(k);
 async function pickScan() {
   const hist = await api('/scans'); const usable = hist.items.filter(s => s.status !== 'running');
-  return { hist: usable, id: qparam('scan') || state.scanId || usable[0]?.id };
+  const id = qparam('scan') || state.scanId || usable[0]?.id;
+  state.pageDemo = usable.find(x => x.id === id)?.source === 'demo';
+  return { hist: usable, id };
 }
 async function findingsPage() {
   const { hist, id } = await pickScan();
-  if (!id) return empty('🔎', 'No findings yet', 'Run a scan first.', h('a', { class: 'btn primary', href: '#/scan' }, 'Run a scan'));
+  if (!id) return empty('🔎', 'No findings yet', forRole('Run a scan first.'), runScanLink());
   const f = { severity: '', category: '', namespace: '', q: '', check_id: qparam('check') || '' }; let offset = 0; const limit = 25; const out = h('div');
   const scanSel = h('select', { 'aria-label': 'Scan', onchange: e => { location.hash = '#/findings?scan=' + e.target.value; } }, hist.map(s => h('option', { value: s.id, selected: s.id === id }, `${when(s.started)} · ${s.profile}${s.source === 'demo' ? ' · DEMO' : ''}`)));
   const sevSel = h('select', { 'aria-label': 'Severity', onchange: e => { f.severity = e.target.value; offset = 0; load(); } }, [h('option', { value: '' }, 'All severities'), ...SEVS.map(s => h('option', { value: s }, SEV_LABEL[s]))]);
@@ -437,7 +464,7 @@ function showFinding(x) {
 // ---------------------------------------------------------------- page: coverage
 async function coveragePage() {
   const { hist, id } = await pickScan();
-  if (!id) return empty('✅', 'No assessment yet', 'Run a scan to see which checks were assessed.', h('a', { class: 'btn primary', href: '#/scan' }, 'Run a scan'));
+  if (!id) return empty('✅', 'No assessment yet', forRole('Run a scan to see which checks were assessed.'), runScanLink());
   const [scan, comp] = await Promise.all([api('/scans/' + id), api(`/scans/${id}/compliance`)]); const s = scan.summary, sc = s.score, results = scan.results;
   const filt = h('select', { 'aria-label': 'Filter by status', onchange: e => paint(e.target.value) }, [['', 'All checks'], ['not_assessed', 'Not assessed'], ['error', 'Error'], ['failed', 'Failed'], ['passed', 'Passed'], ['skipped', 'Skipped']].map(([v, l]) => h('option', { value: v }, l)));
   const tbody = h('tbody');
@@ -468,35 +495,108 @@ async function historyPage() {
     clear(out).append(!r.same_cluster ? banner('warn', 'These scans are from different clusters.') : null, h('p', {}, `Score ${r.score.a ?? '—'} → ${r.score.b ?? '—'} · unchanged findings: ${r.unchanged}`), h('div', { class: 'grid g2' }, list('New in the later scan', r.new), list('Resolved since the earlier scan', r.resolved)));
   });
   const opt = (v) => h('select', { 'aria-label': v === 'a' ? 'Earlier scan' : 'Later scan', onchange: e => { if (v === 'a') a = e.target.value; else b = e.target.value; } }, [h('option', { value: '' }, v === 'a' ? 'Earlier scan…' : 'Later scan…'), ...items.map(s => h('option', { value: s.id }, `${when(s.started)} · ${s.profile}${s.source === 'demo' ? ' · DEMO' : ''}`))]);
-  if (!items.length) return empty('🕘', 'No scan history', 'Completed scans of this cluster appear here.', h('a', { class: 'btn primary', href: '#/scan' }, 'Run a scan'));
+  if (!items.length) return empty('🕘', 'No scan history', forRole('Completed scans of this cluster appear here.'), runScanLink());
   return h('div', { class: 'stack' }, h('h1', {}, 'Scan history'),
-    h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Started', 'Profile', 'Status', 'Score', 'Coverage', 'Findings', ''].map(x => h('th', {}, x)))),
-      h('tbody', {}, items.map(s => h('tr', {}, h('td', {}, when(s.started), s.source === 'demo' ? h('span', { class: 'chip yellow', style: 'margin-left:6px' }, 'DEMO') : null), h('td', {}, s.profile), h('td', {}, s.status), h('td', {}, s.summary?.score?.score ?? '—'), h('td', {}, s.summary?.score ? s.summary.score.coverage + '%' : '—'), h('td', {}, s.summary?.total_findings ?? '—'),
+    h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Started', 'Cluster', 'Profile', 'Status', 'Score', 'Coverage', 'Findings', ''].map(x => h('th', {}, x)))),
+      h('tbody', {}, items.map(s => h('tr', {}, h('td', {}, when(s.started), s.source === 'demo' ? h('span', { class: 'chip yellow', style: 'margin-left:6px' }, 'DEMO') : null), h('td', {}, s.cluster_name || '—'), h('td', {}, s.profile), h('td', {}, s.status), h('td', {}, s.summary?.score?.score ?? '—'), h('td', {}, s.summary?.score ? s.summary.score.coverage + '%' : '—'), h('td', {}, s.summary?.total_findings ?? '—'),
         h('td', {}, h('div', { class: 'row' }, h('a', { class: 'btn small', href: '#/findings?scan=' + s.id }, 'Open'), h('a', { class: 'btn small', href: `/api/scans/${s.id}/export.json`, download: '' }, 'JSON'),
-          h('button', { class: 'btn small ghost', 'aria-label': 'Delete scan', onclick: guard(async () => { if (!confirm('Delete this scan from history?')) return; await api(`/scans/${s.id}/delete`, {}); render(); }) }, 'Delete')))))))),
+          isAdmin() && h('button', { class: 'btn small ghost', 'aria-label': 'Delete scan', onclick: guard(async () => { if (!confirm('Delete this scan from history?')) return; await api(`/scans/${s.id}/delete`, {}); render(); }) }, 'Delete')))))))),
     h('div', { class: 'card stack' }, h('h2', {}, 'Compare two scans'), h('div', { class: 'row' }, opt('a'), opt('b'), cmp), out));
 }
 
-const PAGES = { connect: connectPage, overview: overviewPage, namespaces: namespacesPage, pods: podsPage, scan: scanPage, findings: findingsPage, coverage: coveragePage, history: historyPage };
+const PAGES = { connect: connectPage, overview: overviewPage, namespaces: namespacesPage, pods: podsPage, scan: scanPage, findings: findingsPage, coverage: coveragePage, history: historyPage, users: usersPage };
 
-// ---------------------------------------------------------------- login & boot
-function showLogin() {
-  const d = $('#dlg'), input = h('input', { type: 'password', id: 'tok', autocomplete: 'current-password', 'aria-label': 'Access token' });
-  const go = async e => { e.preventDefault(); try { await api('/login', { token: input.value }); d.close(); location.reload(); } catch (err) { toast(err.message, 'err'); } };
-  clear(d).append(h('div', { class: 'head' }, h('h2', { id: 'dlg-title', style: 'margin:0' }, 'Sign in')), h('form', { class: 'body stack', onsubmit: go }, h('p', {}, 'This KubeShield server requires its access token (KUBESHIELD_ACCESS_TOKEN).'), input, h('button', { class: 'btn primary' }, 'Sign in')));
-  if (!d.open) d.showModal();
+// ---------------------------------------------------------------- page: users (admin)
+function secretDialog(title, username, password) {
+  const d = $('#dlg');
+  clear(d).append(h('div', { class: 'head' }, h('h2', { id: 'dlg-title', style: 'margin:0' }, title)),
+    h('div', { class: 'body stack' }, h('p', {}, `Temporary password for ${username}. It is shown only once and is not stored anywhere readable. Share it securely; they must choose their own password at first sign-in.`), copyable(password),
+      h('div', {}, h('button', { class: 'btn primary', onclick: () => d.close() }, 'Done'))));
+  d.showModal();
+}
+async function usersPage() {
+  const { items } = await api('/users'); const me = state.user.username;
+  const name = h('input', { id: 'nu', autocomplete: 'off', required: true, minlength: 3, maxlength: 32, placeholder: 'e.g. alice' });
+  const role = h('select', { id: 'nr' }, h('option', { value: 'viewer' }, 'Viewer: read scan reports only'), h('option', { value: 'admin' }, 'Administrator: full access'));
+  const pw = h('input', { id: 'np', type: 'password', autocomplete: 'new-password', placeholder: 'Leave empty to generate one' });
+  const add = h('button', { class: 'btn primary', type: 'submit' }, 'Add user');
+  const create = async e => { e.preventDefault(); await busy(add, 'Adding…', async () => {
+    const n = name.value.trim().toLowerCase(), r = await api('/users', { username: n, role: role.value, password: pw.value || undefined });
+    name.value = ''; pw.value = '';
+    if (r.temporary_password) secretDialog('User created', n, r.temporary_password); else toast(`${n} created. They must change the password you set at first sign-in.`);
+    render();
+  })(); };
+  const act = (u, path, body, msg) => guard(async () => { const r = await api(`/users/${u.username}/${path}`, body); if (r.temporary_password) secretDialog('Password reset', u.username, r.temporary_password); else toast(msg); render(); });
+  const row = u => {
+    const self = u.username === me;
+    return h('tr', {}, h('td', {}, u.username, self ? h('span', { class: 'muted small' }, ' (you)') : null),
+      h('td', {}, self ? h('span', { class: 'chip coral' }, u.role) : h('select', { 'aria-label': `Role of ${u.username}`, onchange: e => guard(async () => { try { await api(`/users/${u.username}/update`, { role: e.target.value }); toast('Role updated.'); } finally { render(); } })() },
+        ['viewer', 'admin'].map(r => h('option', { value: r, selected: r === u.role }, r)))),
+      h('td', {}, u.disabled ? h('span', { class: 'chip orange' }, 'Disabled') : h('span', { class: 'chip mint' }, 'Active'), u.must_change ? h('span', { class: 'chip yellow', style: 'margin-left:6px', title: 'Has not chosen their own password yet' }, 'Temporary password') : null),
+      h('td', {}, u.last_login ? when(u.last_login) : 'never'),
+      h('td', {}, self ? null : h('div', { class: 'row' },
+        h('button', { class: 'btn small', onclick: () => { if (confirm(`Reset the password of ${u.username}? Their current password stops working and all their sessions end.`)) act(u, 'reset-password', {})(); } }, 'Reset password'),
+        h('button', { class: 'btn small', onclick: act(u, 'update', { disabled: !u.disabled }, u.disabled ? 'User enabled.' : 'User disabled. Their sessions ended.') }, u.disabled ? 'Enable' : 'Disable'),
+        h('button', { class: 'btn small ghost', onclick: () => { if (confirm(`Delete ${u.username}? This cannot be undone.`)) act(u, 'delete', {}, 'User deleted.')(); } }, 'Delete'))));
+  };
+  return h('div', { class: 'stack' }, h('h1', {}, 'Users'),
+    h('p', { class: 'muted' }, 'Administrators can connect clusters, run scans and manage users. Viewers can only read scan reports (overview, findings, coverage, history); they cannot see or change anything under Connect.'),
+    h('form', { class: 'card stack', onsubmit: create }, h('h2', {}, 'Add a user'),
+      h('div', { class: 'row', style: 'align-items:flex-end' }, h('label', { class: 'field', for: 'nu' }, 'Username', name), h('label', { class: 'field', for: 'nr' }, 'Role', role), h('label', { class: 'field', for: 'np' }, 'Temporary password', pw), add),
+      h('p', { class: 'small muted' }, 'Usernames: 3 to 32 characters (letters, digits, dot, dash, underscore). Passwords: at least 10 characters. The user must choose their own password at first sign-in.')),
+    h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['User', 'Role', 'Status', 'Last sign-in', ''].map(x => h('th', {}, x)))), h('tbody', {}, items.map(row)))));
+}
+
+// ---------------------------------------------------------------- login, password change & boot
+const field = (label, input) => h('label', { class: 'field' }, label, input);
+function showLogin(message) {
+  document.body.dataset.auth = 'out'; state.user = null; state.conn = null; clear($('#nav')); $('#session').hidden = true;
+  if ($('#dlg').open) $('#dlg').close();
+  const user = h('input', { type: 'text', autocomplete: 'username', required: true, autocapitalize: 'none', spellcheck: 'false' });
+  const pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
+  const btn = h('button', { class: 'btn primary', type: 'submit' }, 'Sign in');
+  const go = async e => { e.preventDefault(); await busy(btn, 'Signing in…', async () => { await api('/login', { username: user.value, password: pass.value }); location.hash = ''; location.reload(); })(); };
+  clear($('#main')).append(h('div', { class: 'login card stack' },
+    h('h1', {}, 'Sign in to KubeShield'), message ? banner('warn', message) : null,
+    h('form', { class: 'stack', onsubmit: go }, field('Username', user), field('Password', pass), btn),
+    h('p', { class: 'small muted' }, 'First time? The administrator password is printed once in the server log: ', h('code', {}, 'docker compose logs kubeshield'), '.')));
+  user.focus();
+}
+function passwordForm(forced, done) {
+  const cur = h('input', { type: 'password', autocomplete: 'current-password', required: true }), nw = h('input', { type: 'password', autocomplete: 'new-password', required: true, minlength: 10 }), again = h('input', { type: 'password', autocomplete: 'new-password', required: true });
+  const btn = h('button', { class: 'btn primary', type: 'submit' }, 'Change password');
+  const go = async e => { e.preventDefault(); await busy(btn, 'Saving…', async () => {
+    if (nw.value !== again.value) throw new Error('The new passwords do not match.');
+    await api('/password', { current_password: cur.value, new_password: nw.value }); toast('Password changed.'); done();
+  })(); };
+  return h('form', { class: 'stack', onsubmit: go }, forced ? banner('warn', 'You are using a temporary password. Choose your own to continue.') : null,
+    field(forced ? 'Temporary password' : 'Current password', cur), field('New password (at least 10 characters)', nw), field('Repeat new password', again), btn,
+    h('p', { class: 'small muted' }, 'Changing your password signs you out of all your other sessions.'));
+}
+function showChangePassword(forced) {
+  if (forced) {
+    document.body.dataset.auth = 'out'; clear($('#nav'));
+    clear($('#main')).append(h('div', { class: 'login card stack' }, h('h1', {}, 'Choose a new password'), passwordForm(true, () => location.reload()),
+      h('button', { class: 'btn small ghost', onclick: guard(async () => { await api('/logout', {}); location.hash = ''; location.reload(); }) }, 'Sign out')));
+    return;
+  }
+  const d = $('#dlg');
+  clear(d).append(h('div', { class: 'head' }, h('h2', { id: 'dlg-title', style: 'margin:0' }, 'Change password')), h('div', { class: 'body' }, passwordForm(false, () => d.close())));
+  d.showModal();
 }
 async function boot() {
   applyTheme(document.documentElement.dataset.theme, false);
   $('#theme').addEventListener('click', () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', true));
   $('#menu').addEventListener('click', () => { const o = $('#nav').classList.toggle('open'); $('#menu').setAttribute('aria-expanded', String(o)); });
   $('#dlg').addEventListener('click', e => { if (e.target === $('#dlg')) $('#dlg').close(); });
-  window.addEventListener('hashchange', render);
+  window.addEventListener('hashchange', () => { if (state.user && document.body.dataset.auth === 'in') render(); });
   try {
     state.config = await api('/config');
-    if (state.config.requires_login && !state.config.authenticated) return showLogin();
-    state.conn = state.config.connection;
+    if (!state.config.authenticated) return showLogin();
+    state.user = state.config.user;
+    if (state.user.must_change) return showChangePassword(true);
+    state.conn = state.config.connection || null;
   } catch (e) { return clear($('#main')).append(banner('err', 'Could not reach the KubeShield API: ' + e.message)); }
-  render();
+  document.body.dataset.auth = 'in'; renderSession(); render();
 }
 boot();

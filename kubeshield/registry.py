@@ -78,8 +78,8 @@ def check(id, category, title, severity, needs=(), standards=(), why="", impact=
 class CheckCtx:
     """What a check sees: scoped, permission-aware access to cluster data."""
 
-    def __init__(self, snapshot, namespaces: Optional[Sequence[str]], settings):
-        self.snap, self.namespaces, self.settings = snapshot, namespaces, settings
+    def __init__(self, snapshot, namespaces: Optional[Sequence[str]], settings, stop: Callable[[], bool] = lambda: False):
+        self.snap, self.namespaces, self.settings, self.stop = snapshot, namespaces, settings, stop
         self.evaluated = 0
         self.partial: List[str] = []
 

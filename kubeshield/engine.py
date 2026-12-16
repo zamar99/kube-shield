@@ -20,7 +20,7 @@ from .registry import CATEGORIES, REGISTRY, SEVERITIES, SEVERITY_WEIGHT, CheckCt
 log = logging.getLogger("kubeshield.engine")
 MAX_FINDINGS_PER_CHECK = 200
 PROFILES = {
-    "quick": {"label": "Quick (workloads, RBAC, network, secrets)", "categories": ["workload", "rbac", "network", "secrets", "compliance"]},
+    "quick": {"label": "Quick (workloads, RBAC, network, secrets including recent logs)", "categories": ["workload", "rbac", "network", "secrets", "compliance"]},
     "full": {"label": "Full (every category, including image CVEs)", "categories": list(CATEGORIES)},
     "compliance": {"label": "Compliance (checks mapped to CIS / NSA-CISA / PSS)", "categories": list(CATEGORIES), "mapped_only": True},
     "custom": {"label": "Custom categories", "categories": []},
@@ -163,7 +163,7 @@ class Engine:
                 with scan.lock:
                     scan.current.append(chk.id)
                 try:
-                    return self._evaluate(chk, snap, ctx_ns, scan)
+                    return self._evaluate(chk, snap, ctx_ns, scan, lambda: scan.cancel.is_set() or time.monotonic() > deadline)
                 finally:
                     with scan.lock:
                         scan.current.remove(chk.id)
@@ -202,8 +202,8 @@ class Engine:
         r.update(extra)
         return r, []
 
-    def _evaluate(self, chk, snap, namespaces, scan):
-        ctx = CheckCtx(snap, namespaces, self.settings)
+    def _evaluate(self, chk, snap, namespaces, scan, stop):
+        ctx = CheckCtx(snap, namespaces, self.settings, stop)
         started = time.monotonic()
         try:
             violations = list(chk.fn(ctx))

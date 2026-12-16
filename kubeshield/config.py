@@ -25,13 +25,15 @@ class Settings:
     port: int = 8080
     data_dir: Path = field(default_factory=lambda: Path("data"))
     allowed_hosts: Set[str] = field(default_factory=set)
-    access_token: Optional[str] = None
+    public_origin: str = ""  # e.g. https://kubeshield.example.com when behind a TLS reverse proxy
     agent_url: str = "http://127.0.0.1:7788"
     agent_token: str = ""
     host_cli: str = "agent"  # "agent": talk to the host agent; "direct": app runs on the host itself
     min_k8s_minor: int = 34
     trusted_registries: List[str] = field(default_factory=list)
     max_images: int = 25
+    log_lines: int = 1000  # newest lines read per container; 0 disables log scanning
+    log_max_containers: int = 200
     scan_timeout: int = 900
     kubectl_timeout: int = 30
     max_parallel: int = 4
@@ -52,13 +54,15 @@ class Settings:
             host=_env("HOST", "127.0.0.1"), port=port,
             data_dir=Path(_env("DATA_DIR", "data")),
             allowed_hosts=hosts or {f"localhost:{port}", f"127.0.0.1:{port}"},
-            access_token=_env("ACCESS_TOKEN") or None,
+            public_origin=_env("PUBLIC_ORIGIN").rstrip("/"),
             agent_url=_env("AGENT_URL", "http://127.0.0.1:7788").rstrip("/"),
             agent_token=_env("AGENT_TOKEN"),
             host_cli=_env("HOST_CLI", "agent"),
             min_k8s_minor=int(minor) if minor.isdigit() else 34,
             trusted_registries=[r.strip() for r in _env("TRUSTED_REGISTRIES").split(",") if r.strip()],
             max_images=_int("MAX_IMAGES", 25, 1, 500),
+            log_lines=_int("LOG_LINES", 1000, 0, 20000),
+            log_max_containers=_int("LOG_MAX_CONTAINERS", 200, 1, 5000),
             scan_timeout=_int("SCAN_TIMEOUT", 900, 30, 7200),
             kubectl_timeout=_int("KUBECTL_TIMEOUT", 30, 5, 300),
             max_parallel=_int("MAX_PARALLEL", 4, 1, 16),

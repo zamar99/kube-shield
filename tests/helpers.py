@@ -9,11 +9,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from kubeshield import auth  # noqa: E402
 from kubeshield.config import Settings  # noqa: E402
 from kubeshield.demo import DemoKube  # noqa: E402
 from kubeshield.engine import Engine  # noqa: E402
 from kubeshield.server import App, make_server  # noqa: E402
 from kubeshield.store import Store  # noqa: E402
+
+auth.ITERATIONS = 1000  # fast hashing for tests; production uses the real cost
+ADMIN_PASSWORD = "test-admin-password"
 
 
 def settings(**kw):
@@ -81,12 +85,19 @@ class Client:
         s, b, h = self.raw("POST", path, {} if body is None else body, **kw)
         return s, json.loads(b)
 
+    def login(self, username="admin", password=ADMIN_PASSWORD):
+        self.raw("GET", "/")  # session cookie
+        s, d = self.post("/api/login", {"username": username, "password": password})
+        assert s == 200, d
+        return d["user"]
+
 
 def start_server(**kw):
-    s = settings(db_path_override=None) if False else settings(**kw)
-    import os
-    os.environ["KUBESHIELD_DB"] = ":memory:"
-    srv = make_server(s, App(s, Store(":memory:")))
+    s = settings(**kw)
+    app = App(s, Store(":memory:"))
+    app.accounts.create({"username": "test"}, "admin", "admin", ADMIN_PASSWORD)
+    app.store.set_password(app.store.get_user("admin")["id"], auth.hash_password(ADMIN_PASSWORD), must_change=False)
+    srv = make_server(s, app)
     s.allowed_hosts = {f"127.0.0.1:{srv.server_address[1]}"}
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv

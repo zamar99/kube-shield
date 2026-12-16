@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, discovery, report, standards
+from .auth import Accounts, AuthError, public_user
 from .config import Settings
 from .connections import ConnectError, ConnectionManager
 from .engine import PROFILES, Engine
@@ -30,10 +31,16 @@ MAX_BODY = 2 * 1024 * 1024
 SCAN_ID = re.compile(r"^[0-9a-f]{12}$")
 
 
-class ApiError(Exception):
-    def __init__(self, message, status=400, code="bad_request"):
-        super().__init__(message)
-        self.status, self.code = status, code
+class ApiError(AuthError):
+    pass
+
+
+SESSION_IDLE = 12 * 3600  # seconds without a request before a session expires
+# Handlers a read-only "viewer" may call. Everything else needs the admin role, so a new route is admin-only until listed here.
+VIEWER_OK = {"config", "logout", "change_password", "checks", "scan_list", "scan_get", "scan_findings", "scan_compliance", "compare"}
+PUBLIC = {"config", "login"}  # reachable without signing in (config reveals nothing until you do)
+# A user who must change a temporary password may only do this.
+PASSWORD_CHANGE_ONLY = {"config", "logout", "change_password"}
 
 
 class App:
@@ -42,6 +49,7 @@ class App:
         self.store = store or Store(settings.db_path)
         self.conns = ConnectionManager(settings)
         self.engine = Engine(settings, self.store)
+        self.accounts = Accounts(self.store)
         self.sessions = {}
         self._cache = {}
         self._lock = threading.Lock()
@@ -49,15 +57,37 @@ class App:
     # ---- sessions & limits
     def session(self, sid):
         with self._lock:
-            return self.sessions.get(sid)
+            sess = self.sessions.get(sid)
+            if sess and time.monotonic() - sess["seen"] > SESSION_IDLE:
+                del self.sessions[sid]
+                sess = None
+            if sess:
+                sess["seen"] = time.monotonic()
+            return sess
 
-    def new_session(self):
+    def new_session(self, user=None):
         sid = secrets.token_urlsafe(24)
         with self._lock:
-            self.sessions[sid] = {"auth": not self.settings.access_token, "hits": []}
-            if len(self.sessions) > 200:  # bound memory
-                self.sessions.pop(next(iter(self.sessions)))
+            self.sessions[sid] = {"uid": user["id"] if user else None, "stamp": user["pw_stamp"] if user else None, "hits": [], "seen": time.monotonic()}
+            if len(self.sessions) > 200:  # bound memory; evict anonymous sessions first so a flood of page loads cannot sign people out
+                self.sessions.pop(next((k for k, v in self.sessions.items() if v["uid"] is None and k != sid), next(iter(self.sessions))))
         return sid
+
+    def end_session(self, sid):
+        with self._lock:
+            self.sessions.pop(sid, None)
+
+    def user_of(self, sess):
+        """The signed-in user, re-read from the database on every request so that disabling, deleting, a role change
+        or a password change takes effect immediately."""
+        uid = sess.get("uid")
+        if uid is None:
+            return None
+        user = self.store.get_user_by_id(uid)
+        if not user or user["disabled"] or user["pw_stamp"] != sess["stamp"]:
+            sess["uid"] = None
+            return None
+        return user
 
     @staticmethod
     def allow(sess, limit=240, window=60, bucket="hits"):
@@ -97,20 +127,50 @@ class App:
 
     # ---- handlers; each returns JSON-able data
     def config(self, req):
+        user = req.user
+        if not user:
+            return {"version": __version__, "authenticated": False}
         conn = self.conns.current
-        return {"version": __version__, "requires_login": bool(self.settings.access_token), "authenticated": req.sess["auth"],
-                "tools": {"kubectl": bool(shutil.which(self.settings.kubectl_bin)), "trivy": bool(shutil.which(self.settings.trivy_bin))},
-                "host_cli": {"mode": self.settings.host_cli, "agent_configured": bool(self.settings.agent_token) or self.settings.host_cli == "direct"},
-                "trusted_registries_configured": bool(self.settings.trusted_registries), "min_k8s_minor": self.settings.min_k8s_minor,
-                "profiles": {k: v["label"] for k, v in PROFILES.items()}, "categories": CATEGORIES,
-                "connection": conn.info() if conn else None}
+        out = {"version": __version__, "authenticated": True, "user": public_user(user), "categories": CATEGORIES,
+               "profiles": {k: v["label"] for k, v in PROFILES.items()}, "min_k8s_minor": self.settings.min_k8s_minor}
+        if user["role"] == "admin":
+            out.update({"tools": {"kubectl": bool(shutil.which(self.settings.kubectl_bin)), "trivy": bool(shutil.which(self.settings.trivy_bin))},
+                        "host_cli": {"mode": self.settings.host_cli, "agent_configured": bool(self.settings.agent_token) or self.settings.host_cli == "direct"},
+                        "trusted_registries_configured": bool(self.settings.trusted_registries), "connection": conn.info() if conn else None})
+        return out
 
+    # ---- accounts
     def login(self, req, body):
-        if not self.settings.access_token:
-            return {"ok": True}
-        if not secrets.compare_digest(str(body.get("token", "")), self.settings.access_token):
-            raise ApiError("Invalid access token.", 401, "invalid_token")
-        req.sess["auth"] = True
+        user = self.accounts.authenticate(body.get("username", ""), body.get("password", ""))
+        self.end_session(req.sid)  # a fresh session id on every sign-in (no session fixation)
+        req.new_sid = self.new_session(user)
+        return {"user": public_user(user)}
+
+    def logout(self, req, body):
+        self.end_session(req.sid)
+        req.new_sid = self.new_session()
+        return {"ok": True}
+
+    def change_password(self, req, body):
+        user = self.accounts.change_password(req.user, body.get("current_password", ""), body.get("new_password", ""))
+        req.sess["stamp"] = user["pw_stamp"]  # this session stays signed in; every other session of the user ends
+        return {"user": public_user(user)}
+
+    def users_list(self, req, body=None):
+        return {"items": [public_user(u) for u in self.store.list_users()]}
+
+    def user_create(self, req, body):
+        user, generated = self.accounts.create(req.user, body.get("username", ""), body.get("role", ""), body.get("password") or None)
+        return {"user": user, "temporary_password": generated}
+
+    def user_update(self, req, username, body):
+        return {"user": self.accounts.update(req.user, username, body.get("role"), body.get("disabled"))}
+
+    def user_reset(self, req, username, body):
+        return {"temporary_password": self.accounts.reset_password(req.user, username)}
+
+    def user_delete(self, req, username, body):
+        self.accounts.delete(req.user, username)
         return {"ok": True}
 
     def kubeconfig_inspect(self, req, body):
@@ -179,16 +239,21 @@ class App:
             raise ApiError(str(e), 409 if "already running" in str(e) else 400)
         return scan.public()
 
+    @staticmethod
+    def for_user(user, meta):
+        """Viewers get scan data without the connection details (context names, method, provider internals)."""
+        return meta if user["role"] == "admin" else {k: v for k, v in meta.items() if k != "connection"}
+
     def scan_list(self, req, body=None):
         conn = self.conns.current
-        cluster = None if req.query.get("all") else (conn.cluster_id if conn else "__none__")
+        cluster = None if req.query.get("all") or req.user["role"] != "admin" else (conn.cluster_id if conn else "__none__")
         rows = self.store.list(cluster, 50)
         running = [s.public() for s in self.engine.scans.values() if s.status == "running" and (cluster is None or s.cluster_id == cluster)]
         return {"items": running + [r for r in rows if r["id"] not in {x["id"] for x in running}]}
 
     def scan_get(self, req, scan_id):
         meta, results, _ = self.scan_data(scan_id)
-        return {**meta, "results": results}
+        return {**self.for_user(req.user, meta), "results": results}
 
     def scan_findings(self, req, scan_id):
         _, _, findings = self.scan_data(scan_id)
@@ -208,14 +273,14 @@ class App:
     def scan_compliance(self, req, scan_id):
         return standards.report(self.scan_data(scan_id)[1])
 
-    def scan_cancel(self, req, scan_id):
+    def scan_cancel(self, req, scan_id, body=None):
         scan = self.engine.get(scan_id)
         if not scan or scan.status != "running":
             raise ApiError("This scan is not running.", 409, "not_running")
         scan.cancel.set()
         return {"ok": True}
 
-    def scan_delete(self, req, scan_id):
+    def scan_delete(self, req, scan_id, body=None):
         if self.engine.get(scan_id) and self.engine.get(scan_id).status == "running":
             raise ApiError("Cancel the scan first.", 409)
         self.engine.scans.pop(scan_id, None)
@@ -236,7 +301,10 @@ class App:
 
 Route = tuple  # (method, regex, handler name, needs_body)
 ROUTES = [
-    ("GET", r"/api/config", "config", False), ("POST", r"/api/login", "login", True),
+    ("GET", r"/api/config", "config", False), ("POST", r"/api/login", "login", True), ("POST", r"/api/logout", "logout", True),
+    ("POST", r"/api/password", "change_password", True), ("GET", r"/api/users", "users_list", False), ("POST", r"/api/users", "user_create", True),
+    ("POST", r"/api/users/(?P<id>[a-z0-9._-]+)/update", "user_update", True), ("POST", r"/api/users/(?P<id>[a-z0-9._-]+)/reset-password", "user_reset", True),
+    ("POST", r"/api/users/(?P<id>[a-z0-9._-]+)/delete", "user_delete", True),
     ("POST", r"/api/connect/kubeconfig/inspect", "kubeconfig_inspect", True), ("POST", r"/api/connect/kubeconfig", "kubeconfig_connect", True),
     ("GET", r"/api/connect/host-status", "host_status", False), ("POST", r"/api/connect/clusters", "cloud_clusters", True),
     ("POST", r"/api/connect/cloud", "cloud_connect", True), ("POST", r"/api/connect/demo", "demo_connect", True),
@@ -247,7 +315,6 @@ ROUTES = [
     ("GET", r"/api/scans/(?P<id>[^/]+)/compliance", "scan_compliance", False), ("POST", r"/api/scans/(?P<id>[^/]+)/cancel", "scan_cancel", True),
     ("POST", r"/api/scans/(?P<id>[^/]+)/delete", "scan_delete", True), ("GET", r"/api/compare", "compare", False),
 ]
-PUBLIC = {"/api/config", "/api/login"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -279,6 +346,10 @@ class Handler(BaseHTTPRequestHandler):
     def _host_ok(self):
         return self.headers.get("Host", "") in self.server.app.settings.allowed_hosts
 
+    def _cookie_header(self, sid):
+        secure = "; Secure" if self.server.app.settings.public_origin.startswith("https://") else ""
+        return ("Set-Cookie", f"ks_sid={sid}; HttpOnly; SameSite=Strict; Path=/{secure}")
+
     def _cookie(self):
         for part in self.headers.get("Cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
@@ -303,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
         sess = app.session(sid) if sid else None
         if method == "GET" and url.path in STATIC:
             if not sess:
-                extra.append(("Set-Cookie", f"ks_sid={app.new_session()}; HttpOnly; SameSite=Strict; Path=/"))
+                extra.append(self._cookie_header(app.new_session()))
             name, ctype = STATIC[url.path]
             return self._send(200, (WEB / name).read_bytes(), ctype, extra)
         if method == "GET" and url.path.startswith("/api/scans/") and url.path.endswith(("/export.json", "/report.html")):
@@ -314,26 +385,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": "Reload the page to start a session.", "code": "no_session"})
         if method == "POST":
             origin = self.headers.get("Origin")
-            if origin != "http://" + self.headers.get("Host", "") or self.headers.get_content_type() != "application/json":
+            same_origin = origin in ("http://" + self.headers.get("Host", ""), app.settings.public_origin or None)
+            if not same_origin or self.headers.get_content_type() != "application/json":
                 return self._json(403, {"error": "Cross-origin request blocked.", "code": "csrf"})
         if not app.allow(sess):
             return self._json(429, {"error": "Too many requests.", "code": "rate_limited"})
-        if app.settings.access_token and not sess["auth"] and url.path not in PUBLIC:
-            return self._json(401, {"error": "Login required.", "code": "login_required"})
         for m, pattern, name, has_body in ROUTES:
             match = re.fullmatch(pattern, url.path)
             if m == method and match:
                 break
         else:
             return self._json(404, {"error": "Not found.", "code": "not_found"})
-        self.sess = sess
+        self.sess, self.sid, self.new_sid = sess, sid, None
         self.query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        self.user = app.user_of(sess)
+        if name not in PUBLIC and not self.user:
+            return self._json(401, {"error": "Sign in required.", "code": "login_required"})
+        if self.user and self.user["must_change"] and name not in PASSWORD_CHANGE_ONLY:
+            return self._json(403, {"error": "Change your temporary password first.", "code": "password_change_required"})
+        if self.user and self.user["role"] != "admin" and name not in VIEWER_OK:
+            return self._json(403, {"error": "Your account is read-only. Ask an administrator.", "code": "forbidden"})
         try:
-            args = [self] + ([self._body()] if has_body else [])
-            if match.groupdict():
-                args = [self, match["id"]]
-            self._json(200, getattr(app, name)(*args))
-        except ApiError as e:
+            args = [self] + ([match["id"]] if match.groupdict() else []) + ([self._body()] if has_body else [])
+            data = getattr(app, name)(*args)
+            self._json(200, data, [self._cookie_header(self.new_sid)] if self.new_sid else ())
+        except AuthError as e:
             self._json(e.status, {"error": str(e), "code": e.code})
         except ConnectError as e:
             self._json(e.status, {"error": str(e), "code": e.code})
@@ -357,12 +433,16 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def _download(self, app, sess, url):
-        if not sess or (app.settings.access_token and not sess["auth"]):
-            return self._json(401, {"error": "Login required.", "code": "login_required"})
+        user = app.user_of(sess) if sess else None
+        if not user:
+            return self._json(401, {"error": "Sign in required.", "code": "login_required"})
+        if user["must_change"]:
+            return self._json(403, {"error": "Change your temporary password first.", "code": "password_change_required"})
         parts = url.path.split("/")
         try:
             meta, results, findings = app.scan_data(parts[3])
-        except ApiError as e:
+            meta = app.for_user(user, meta)
+        except AuthError as e:
             return self._json(e.status, {"error": str(e), "code": e.code})
         if parts[4] == "export.json":
             body = json.dumps({"scan": meta, "results": results, "findings": findings}, indent=2).encode()
@@ -378,15 +458,30 @@ def make_server(settings: Settings, app: App = None) -> ThreadingHTTPServer:
     return server
 
 
+def banner(title, password, note):
+    bar = "=" * 64
+    print(f"\n{bar}\n  {title}\n  Username: admin\n  Password: {password}\n  {note}\n{bar}\n", flush=True)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", stream=sys.stdout)
     logging.getLogger().handlers[0].addFilter(RedactingFilter())
     settings = Settings.from_env()
+    if sys.argv[1:] == ["reset-admin"]:  # recovery: run on the machine that has the database
+        password = Accounts(Store(settings.db_path)).reset_admin()
+        banner("KubeShield admin password reset", password, "Temporary: you must choose a new one at the next sign-in.")
+        return
+    if sys.argv[1:]:
+        sys.exit("Usage: python -m kubeshield [reset-admin]")
     server = make_server(settings)
+    first_run = server.app.accounts.bootstrap()
+    if first_run:  # printed directly, not through logging: it must reach `docker compose logs` untouched by the redaction filter
+        banner("KubeShield first-run setup: sign in with this administrator account", first_run,
+               "Shown once. You must change it at first sign-in. Lost it? Run: python -m kubeshield reset-admin")
     log.info("KubeShield %s listening on http://%s:%s (allowed hosts: %s)", __version__, settings.host, settings.port, ", ".join(sorted(settings.allowed_hosts)))
-    if settings.host not in ("127.0.0.1", "localhost") and not settings.access_token:
-        log.warning("Listening on %s without KUBESHIELD_ACCESS_TOKEN. Make sure the port is only published to localhost "
-                    "(the compose file does this); otherwise anyone who can reach it can scan the connected cluster.", settings.host)
+    if settings.host not in ("127.0.0.1", "localhost") and not settings.public_origin.startswith("https://"):
+        log.warning("Listening on %s over plain HTTP: sign-in passwords are not encrypted in transit. Publish the port only to "
+                    "localhost (the compose file does this) or put a TLS-terminating proxy in front and set KUBESHIELD_PUBLIC_ORIGIN.", settings.host)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

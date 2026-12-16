@@ -3,7 +3,7 @@ services:
     build: .
     image: kubeshield:local
     ports:
-      - "127.0.0.1:${KUBESHIELD_PORT:-8080}:8080"   # loopback only: do not expose without KUBESHIELD_ACCESS_TOKEN
+      - "127.0.0.1:${KUBESHIELD_PORT:-8080}:8080"   # loopback only: sign-in uses plain HTTP, so do not publish beyond localhost without a TLS proxy
     env_file:
       - path: .env
         required: false

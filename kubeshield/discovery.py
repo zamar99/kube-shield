@@ -13,7 +13,7 @@ PERMISSION_PROBES = [  # (verb, resource, what it enables)
     ("list", "serviceaccounts", "Service account checks"), ("list", "roles.rbac.authorization.k8s.io", "RBAC role checks"),
     ("list", "rolebindings.rbac.authorization.k8s.io", "RBAC binding checks"), ("list", "clusterroles.rbac.authorization.k8s.io", "RBAC cluster role checks"),
     ("list", "clusterrolebindings.rbac.authorization.k8s.io", "RBAC cluster binding checks"), ("list", "configmaps", "ConfigMap credential check"),
-    ("list", "secrets", "Secret metadata checks (values are never read)"), ("list", "persistentvolumes", "Storage checks"),
+    ("list", "secrets", "Secret metadata checks (values are never read)"), ("get", "pods/log", "Credential detection in container logs"), ("list", "persistentvolumes", "Storage checks"),
     ("list", "persistentvolumeclaims", "Storage checks"), ("list", "storageclasses.storage.k8s.io", "Storage encryption check"),
     ("list", "validatingwebhookconfigurations.admissionregistration.k8s.io", "Admission controller detection"),
     ("get", "nodes/proxy", "Kubelet configuration checks"),

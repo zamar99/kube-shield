@@ -110,6 +110,17 @@ def build() -> Dict[str, list]:
     }
 
 
+# (namespace, pod, container, previous instance) -> log text. All values are fictional.
+LOGS = {
+    ("shop", "web-0", "web", False): "starting nginx\nupstream auth header: Authorization: Bearer demo0only0token0value0123456789\nGET /health 200\n",
+    ("shop", "api-0", "api", False): "api listening on :8080\nconnecting to postgres://app:demo-only-credential@db:5432/shop\n"
+                                     "aws client ready key=" + "AKIA" + "IOSFODNN7EXAMPLE" + "\n",
+    ("monitoring", "crashy-0", "crashy", True): "boot failed\nconfig dump: db_password=demo-only-credential retries=3\n",
+    ("payments", "ledger-0", "ledger", False): "password: incorrect for user alice\ntoken expired, refreshing\n"
+                                               "loaded secret=payments/ledger-db\nsession_id=abc123def456 request_id=9f8e7d\n",
+}
+
+
 class DemoKube:
     live = False
     demo = True
@@ -133,6 +144,9 @@ class DemoKube:
 
     def node_config(self, node):
         raise PermissionError("nodes/proxy is forbidden for the demo identity")
+
+    def logs(self, namespace, pod, container, lines, limit_bytes, previous=False):
+        return LOGS.get((namespace, pod, container, previous), "ready\n")
 
     def can_i(self, verb, resource, all_namespaces=True):
         return not (resource.startswith("validatingwebhook") or resource == "nodes/proxy")

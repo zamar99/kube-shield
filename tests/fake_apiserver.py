@@ -8,9 +8,10 @@ import ssl
 import subprocess
 import tempfile
 import threading
+from urllib.parse import parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from kubeshield.demo import build
+from kubeshield.demo import LOGS, build
 
 # (group, version, plural, kind, namespaced, demo-key)
 TABLE = [("", "v1", "namespaces", "Namespace", False, "namespaces"), ("", "v1", "nodes", "Node", False, "nodes"), ("", "v1", "pods", "Pod", True, "pods"),
@@ -72,6 +73,14 @@ def make(token="good-token", forbidden=(), forbidden_ns=(), cluster_wide_pods_fo
                 g = m.group(1) or ""
                 return self.send(200, {"kind": "APIResourceList", "groupVersion": (g + "/v1") if g else "v1", "resources": [
                     {"name": t[2], "singularName": "", "namespaced": t[4], "kind": t[3], "verbs": ["get", "list"]} for t in TABLE if t[0] == g]})
+            m = re.fullmatch(r"/api/v1/namespaces/([^/]+)/pods/([^/]+)/log", path)
+            if m:
+                if "pods/log" in state["forbidden"] or m.group(1) in forbidden_ns:
+                    return self.send(*status(403, "Forbidden", 'pods "x" is forbidden: User "u" cannot get resource "pods/log"'))
+                q = parse_qs(self.path.partition("?")[2])
+                key = (m.group(1), m.group(2), q["container"][0], q.get("previous") == ["true"])
+                body = LOGS.get(key, "ready\n")
+                return self.send(200, body if isinstance(body, bytes) else body.encode(), "text/plain")
             m = re.fullmatch(r"/api/v1(?:/namespaces/([^/]+))?/([a-z]+)(?:/([^/]+))?|/apis/[^/]+/v1(?:/namespaces/([^/]+))?/([a-z]+)(?:/([^/]+))?", path)
             if not m:
                 return self.send(*status(404, "NotFound", "not found"))

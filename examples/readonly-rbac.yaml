@@ -13,6 +13,11 @@ rules:
   - apiGroups: [""]
     resources: [namespaces, nodes, pods, services, serviceaccounts, configmaps, persistentvolumes, persistentvolumeclaims, secrets]
     verbs: [get, list]
+  # Container logs, to detect credentials written to them (LOG-001/002). Logs can contain sensitive data:
+  # omit this rule if that is not acceptable, and those two checks report "Not assessed".
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: [roles, rolebindings, clusterroles, clusterrolebindings]
     verbs: [get, list]

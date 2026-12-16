@@ -110,4 +110,9 @@ tr:last-child td { border-bottom: 0; } tbody tr:hover { background: var(--surfac
 dialog { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); width: min(820px, 94vw); max-height: 90vh; padding: 0; box-shadow: var(--shadow); }
 dialog::backdrop { background: rgb(0 0 0 / .5); } dialog .head { display: flex; gap: 10px; align-items: flex-start; padding: 16px 20px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--surface); }
 dialog .body { padding: 16px 20px 22px; overflow: auto; max-height: calc(90vh - 70px); } dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; } dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; word-break: break-word; }
+/* signed-out screens (login, forced password change) show no navigation */
+body[data-auth="out"] #nav, body[data-auth="out"] #menu, body[data-auth="out"] #conn-pill, body[data-auth="out"] #session, body[data-auth="out"] #readonly { display: none !important; }
+body[data-auth="out"] .shell { grid-template-columns: minmax(0, 1fr); }
+.login { max-width: 420px; margin: 7vh auto 0; }
+#session { gap: 6px; }
 @media print { .top, nav, #toasts { display: none; } .shell { display: block; } }

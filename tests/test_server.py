@@ -9,7 +9,7 @@ class ServerTests(unittest.TestCase):
     def setUpClass(cls):
         cls.srv = start_server()
         cls.c = Client(cls.srv)
-        cls.c.raw("GET", "/")  # obtains the session cookie
+        cls.c.login()
 
     @classmethod
     def tearDownClass(cls):
@@ -88,22 +88,6 @@ class ServerTests(unittest.TestCase):
     def test_cloud_endpoints_validate_provider(self):
         self.assertEqual(self.c.post("/api/connect/cloud", {"provider": "rm -rf"})[0], 400)
         self.assertEqual(self.c.post("/api/connect/clusters", {"provider": "x"})[0], 400)
-
-
-class AccessTokenTests(unittest.TestCase):
-    def test_login_required_when_token_configured(self):
-        srv = start_server(access_token="s3cret-token")
-        try:
-            c = Client(srv)
-            c.raw("GET", "/")
-            self.assertEqual(c.get("/api/cluster")[1]["code"], "login_required")
-            self.assertEqual(c.post("/api/login", {"token": "wrong"})[0], 401)
-            self.assertEqual(c.get("/api/namespaces")[0], 401)
-            self.assertEqual(c.post("/api/login", {"token": "s3cret-token"})[0], 200)
-            self.assertEqual(c.get("/api/checks")[0], 200)
-            self.assertEqual(Client(srv).raw("GET", "/api/scans/x/export.json")[0], 401)
-        finally:
-            srv.shutdown()
 
 
 if __name__ == "__main__":
